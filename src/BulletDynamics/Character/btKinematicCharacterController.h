@@ -30,8 +30,18 @@ class btCollisionDispatcher;
 class btPairCachingGhostObject;
 
 ///btKinematicCharacterController is an object that supports a sliding motion in a world.
-///It uses a ghost object and convex sweep test to test for upcoming collisions. This is combined with discrete collision detection to recover from penetrations.
-///Interaction between btKinematicCharacterController and dynamic rigid bodies needs to be explicity implemented by the user.
+///It uses a btPairCachingGhostObject and convex sweep test to test for upcoming collisions. This is combined with discrete collision detection to recover from penetrations.
+///Interaction between btKinematicCharacterController and dynamic rigid bodies needs to be explicitly implemented by the user.
+///
+///Required world setup (from BulletCollision/CollisionDispatch/btGhostObject.h):
+///1. Register a btGhostPairCallback on the broadphase overlapping pair cache before adding ghostObject to the world:
+///   world->getBroadphase()->getOverlappingPairCache()->setInternalGhostPairCallback(ghostPairCallback).
+///   Without this callback, the ghost object receives no overlapping pairs and passes through geometry.
+///   The pair cache stores a non-owning pointer, so the caller retains ownership of ghostPairCallback.
+///2. Set the convex collision shape on the btPairCachingGhostObject (ghostObject->setCollisionShape(convexShape)),
+///   configure its collision flags (commonly btCollisionObject::CF_CHARACTER_OBJECT), and add it to the world:
+///   world->addCollisionObject(ghostObject, btBroadphaseProxy::CharacterFilter, btBroadphaseProxy::AllFilter).
+///3. Register this controller with the dynamics world using world->addAction(characterController).
 ATTRIBUTE_ALIGNED16(class)
 btKinematicCharacterController : public btCharacterControllerInterface
 {

@@ -26,10 +26,11 @@ class btConvexShape;
 
 class btDispatcher;
 
-///The btGhostObject can keep track of all objects that are overlapping
-///By default, this overlap is based on the AABB
+///The btGhostObject can keep track of all objects that are overlapping.
+///By default, this overlap is based on the AABB.
 ///This is useful for creating a character controller, collision sensors/triggers, explosions etc.
-///We plan on adding rayTest and other queries for the btGhostObject
+///To receive overlapping pair updates from the broadphase, register a btGhostPairCallback via
+///broadphase->getOverlappingPairCache()->setInternalGhostPairCallback(ghostPairCallback) before adding ghost objects to the world.
 ATTRIBUTE_ALIGNED16(class)
 btGhostObject : public btCollisionObject
 {
@@ -93,6 +94,9 @@ public:
 	}
 };
 
+///The btPairCachingGhostObject extends btGhostObject with an internal btHashedOverlappingPairCache.
+///This pair cache supports narrowphase collision manifold queries such as those used by btKinematicCharacterController.
+///Like btGhostObject, it requires a btGhostPairCallback registered on the broadphase overlapping pair cache.
 class btPairCachingGhostObject : public btGhostObject
 {
 	btHashedOverlappingPairCache* m_hashPairCache;
@@ -114,6 +118,8 @@ public:
 };
 
 ///The btGhostPairCallback interfaces and forwards adding and removal of overlapping pairs from the btBroadphaseInterface to btGhostObject.
+///Register an instance with broadphase->getOverlappingPairCache()->setInternalGhostPairCallback(ghostPairCallback) before adding ghost objects to the world.
+///The overlapping pair cache stores a non-owning pointer, so the caller must keep the callback alive while the broadphase uses it.
 class btGhostPairCallback : public btOverlappingPairCallback
 {
 public:
