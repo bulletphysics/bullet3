@@ -3550,7 +3550,7 @@ B3_SHARED_API int b3ChangeDynamicsInfoSetMaxJointVelocity(b3SharedMemoryCommandH
 	struct SharedMemoryCommand* command = (struct SharedMemoryCommand*)commandHandle;
 	b3Assert(command->m_type == CMD_CHANGE_DYNAMICS_INFO);
 	command->m_changeDynamicsInfoArgs.m_bodyUniqueId = bodyUniqueId;
-	command->m_changeDynamicsInfoArgs.m_linkIndex = -1;
+	// Preserve the link selected by other changes in the same command.
 	command->m_changeDynamicsInfoArgs.m_maxJointVelocity = maxJointVelocity;
 	command->m_updateFlags |= CHANGE_DYNAMICS_INFO_SET_MAX_JOINT_VELOCITY;
 	return 0;
