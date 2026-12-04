@@ -45,6 +45,52 @@ class TestPybulletMethods(unittest.TestCase):
     p.disconnect()
 
 
+class TestPybulletChangeDynamics(unittest.TestCase):
+
+  def setUp(self):
+    self.client = pybullet.connect(pybullet.DIRECT)
+    shape = pybullet.createCollisionShape(pybullet.GEOM_SPHERE, radius=0.1)
+    self.body = pybullet.createMultiBody(
+        baseMass=0, baseCollisionShapeIndex=shape,
+        linkMasses=[1], linkCollisionShapeIndices=[shape],
+        linkVisualShapeIndices=[-1], linkPositions=[[0, 0, 1]],
+        linkOrientations=[[0, 0, 0, 1]],
+        linkInertialFramePositions=[[0, 0, 0]],
+        linkInertialFrameOrientations=[[0, 0, 0, 1]],
+        linkParentIndices=[0], linkJointTypes=[pybullet.JOINT_PRISMATIC],
+        linkJointAxis=[[0, 0, 1]])
+
+  def tearDown(self):
+    pybullet.disconnect(self.client)
+
+  def test_joint_limits_with_max_velocity(self):
+    pybullet.changeDynamics(self.body, 0, jointLowerLimit=-0.5,
+                            jointUpperLimit=0.5, maxJointVelocity=1)
+    pybullet.setJointMotorControl2(self.body, 0, pybullet.POSITION_CONTROL,
+                                   targetPosition=2)
+    for _ in range(480):
+      pybullet.stepSimulation()
+    position, velocity = pybullet.getJointState(self.body, 0)[:2]
+    self.assertAlmostEqual(position, 0.5, places=5)
+    self.assertAlmostEqual(velocity, 0, places=5)
+
+  def test_link_mass_with_max_velocity(self):
+    pybullet.changeDynamics(self.body, 0, mass=2, maxJointVelocity=1)
+    self.assertEqual(pybullet.getDynamicsInfo(self.body, 0)[0], 2)
+    self.assertEqual(pybullet.getDynamicsInfo(self.body, -1)[0], 0)
+
+  def test_max_velocity_without_link_changes(self):
+    for link in (-1, 0):
+      with self.subTest(link=link):
+        pybullet.resetJointState(self.body, 0, 0)
+        pybullet.changeDynamics(self.body, link, maxJointVelocity=1)
+        pybullet.setJointMotorControl2(self.body, 0, pybullet.VELOCITY_CONTROL,
+                                       targetVelocity=10, force=100)
+        for _ in range(20):
+          pybullet.stepSimulation()
+        self.assertAlmostEqual(pybullet.getJointState(self.body, 0)[1], 1)
+
+
 class TestPybulletJacobian(unittest.TestCase):
 
   def getMotorJointStates(self, robot):
