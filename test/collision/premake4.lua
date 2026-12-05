@@ -28,6 +28,8 @@
 		"**.h",
 		"../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.cpp",
 		"../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.h",
+		"../../src/BulletCollision/NarrowPhaseCollision/btGjkEpa2.cpp",
+		"../../src/BulletCollision/CollisionShapes/btBoxShape.cpp",
 
 -- the *Shape.* files are not strictly necessary if you provide your own 'support' function
 		"../../src/BulletCollision/CollisionShapes/btSphereShape.cpp",

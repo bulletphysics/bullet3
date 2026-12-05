@@ -28,6 +28,8 @@ subject to the following restrictions:
 #include "BulletCollision/CollisionShapes/btHeightfieldTerrainShape.h"
 #include "BulletCollision/CollisionShapes/btSphereShape.h"
 #include "BulletCollision/CollisionShapes/btMultiSphereShape.h"
+#include "BulletCollision/CollisionShapes/btBoxShape.h"
+#include "BulletCollision/NarrowPhaseCollision/btGjkEpa2.h"
 
 #include "BulletCollision/NarrowPhaseCollision/btComputeGjkEpaPenetration.h"
 #include "BulletCollision/NarrowPhaseCollision/btGjkEpa3.h"
@@ -292,6 +294,82 @@ TEST(BulletCollisionTest, Heightfield_ProcessAllTriangles_FiltersByUpAxis)
 	triangles.clear();
 	shape.processAllTriangles(&collector, btVector3(0, 0, 0), btVector3(20, 20, 5));
 	EXPECT_EQ(triangles.size(), 0);
+}
+
+///Two boxes with parallel faces whose minimum penetration is known exactly: EPA must reach it, not stop on the
+///first degenerate face it meets and return a face of the unfinished polytope
+struct BoxPenetrationCase
+{
+	const char* m_name;
+	btVector3 m_halfExtentsA;
+	btVector3 m_halfExtentsB;
+	btVector3 m_originB;
+	btScalar m_depth;
+};
+
+const BoxPenetrationCase boxPenetrationCases[] = {
+	///Two 1 m cubes, B moved 0.5 along x: the depth is 0.5, along x
+	{"face-aligned cubes", btVector3(0.5, 0.5, 0.5), btVector3(0.5, 0.5, 0.5), btVector3(0.5, 0, 0), btScalar(0.5)},
+	///A 0.2 m cube centred in a 0.5 m cube: the depth is 0.35, along any axis
+	{"cube in cube", btVector3(0.1, 0.1, 0.1), btVector3(0.25, 0.25, 0.25), btVector3(0, 0, 0), btScalar(0.35)},
+};
+
+///Far above EPA_ACCURACY's effect on these planar cases, far below the errors of an unfinished polytope (>0.05)
+const btScalar boxPenetrationTolerance = btScalar(0.001);
+
+///The first guess btGjkEpaPenetrationDepthSolver tries: the difference of the origins
+btVector3 boxPenetrationGuess(const BoxPenetrationCase& c)
+{
+	return c.m_originB.fuzzyZero() ? btVector3(1, 0, 0) : c.m_originB;
+}
+
+void checkBoxPenetration(const BoxPenetrationCase& c, bool penetrating, btScalar distance, const btVector3& normal)
+{
+	ASSERT_TRUE(penetrating) << c.m_name;
+	EXPECT_NEAR(-c.m_depth, distance, boxPenetrationTolerance) << c.m_name;
+	///The minimum is along a face normal: one component of the unit normal is +-1
+	EXPECT_NEAR(btScalar(1), normal.absolute()[normal.absolute().maxAxis()], boxPenetrationTolerance) << c.m_name;
+}
+
+const int numBoxPenetrationCases = sizeof(boxPenetrationCases) / sizeof(boxPenetrationCases[0]);
+
+TEST(BulletCollisionTest, GjkEpa2BoxBoxPenetration)
+{
+	for (int i = 0; i < numBoxPenetrationCases; ++i)
+	{
+		const BoxPenetrationCase& c = boxPenetrationCases[i];
+		btBoxShape a(c.m_halfExtentsA);
+		btBoxShape b(c.m_halfExtentsB);
+		a.setMargin(0);
+		b.setMargin(0);
+		btTransform transformB = btTransform::getIdentity();
+		transformB.setOrigin(c.m_originB);
+		btGjkEpaSolver2::sResults results;
+		bool penetrating = btGjkEpaSolver2::Penetration(&a, btTransform::getIdentity(), &b, transformB,
+														 boxPenetrationGuess(c), results);
+		checkBoxPenetration(c, penetrating, results.distance, results.normal);
+	}
+}
+
+TEST(BulletCollisionTest, GjkEpa3BoxBoxPenetration)
+{
+	for (int i = 0; i < numBoxPenetrationCases; ++i)
+	{
+		const BoxPenetrationCase& c = boxPenetrationCases[i];
+		btBoxShape boxA(c.m_halfExtentsA);
+		btBoxShape boxB(c.m_halfExtentsB);
+		boxA.setMargin(0);
+		boxB.setMargin(0);
+		ConvexWrap a, b;
+		a.m_convex = &boxA;
+		a.m_worldTrans = btTransform::getIdentity();
+		b.m_convex = &boxB;
+		b.m_worldTrans = btTransform::getIdentity();
+		b.m_worldTrans.setOrigin(c.m_originB);
+		btGjkEpaSolver3::sResults results;
+		bool penetrating = btGjkEpaSolver3_Penetration(a, b, boxPenetrationGuess(c), results);
+		checkBoxPenetration(c, penetrating, results.distance, results.normal);
+	}
 }
 
 }  // namespace
