@@ -22,6 +22,8 @@ ENDIF()
 		main.cpp
 		../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.cpp
 		../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.h
+		../../src/BulletCollision/NarrowPhaseCollision/btGjkEpa2.cpp
+		../../src/BulletCollision/CollisionShapes/btBoxShape.cpp
 		../../src/BulletCollision/CollisionShapes/btSphereShape.cpp
 		../../src/BulletCollision/CollisionShapes/btMultiSphereShape.cpp
 		../../src/BulletCollision/CollisionShapes/btPolyhedralConvexShape.cpp

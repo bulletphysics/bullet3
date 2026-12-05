@@ -67,7 +67,9 @@ struct btGjkEpaSolver3
 
 /* EPA	*/
 #define EPA_MAX_VERTICES 64
-#define EPA_MAX_FACES (EPA_MAX_VERTICES * 2)
+/* An iteration holds the polytope (2V - 4 faces for V vertices) and its new horizon faces (at most V - 1) before
+   the visible faces are released, so 3V keeps the vertex budget, not the face store, the limit. */
+#define EPA_MAX_FACES (EPA_MAX_VERTICES * 3)
 #define EPA_MAX_ITERATIONS 255
 #define EPA_ACCURACY ((btScalar)0.0001)
 #define EPA_FALLBACK (10 * EPA_ACCURACY)
@@ -579,6 +581,8 @@ struct EPA
 	U m_nextsv;
 	sList m_hull;
 	sList m_stock;
+	sFace* m_visible[EPA_MAX_FACES];
+	U m_nvisible;
 	/* Methods		*/
 	EPA()
 	{
@@ -614,6 +618,7 @@ struct EPA
 		m_normal = btVector3(0, 0, 0);
 		m_depth = 0;
 		m_nextsv = 0;
+		m_nvisible = 0;
 		for (U i = 0; i < EPA_MAX_FACES; ++i)
 		{
 			append(m_stock, &m_fc_store[EPA_MAX_FACES - i - 1]);
@@ -677,6 +682,13 @@ struct EPA
 												best->f[j], best->e[j],
 												horizon);
 							}
+							/* Release the visible faces now that no face links to them any more */
+							for (U k = 0; k < m_nvisible; ++k)
+							{
+								remove(m_hull, m_visible[k]);
+								append(m_stock, m_visible[k]);
+							}
+							m_nvisible = 0;
 							if (valid && (horizon.nf >= 3))
 							{
 								bind(horizon.cf, 1, horizon.ff, 2);
@@ -842,7 +854,9 @@ struct EPA
 		if (f->pass != pass)
 		{
 			const U e1 = i1m3[e];
-			if ((btDot(f->n, w->w) - f->d) < -EPA_PLANE_EPS)
+			/* Test w against the plane of f: f->d is the distance from the origin to the triangle, which exceeds the
+			   plane offset when the origin projects outside it, and a w on the plane then made a degenerate face. */
+			if ((btDot(f->n, w->w) - btDot(f->n, f->c[0]->w)) < -EPA_PLANE_EPS)
 			{
 				sFace* nf = newface(f->c[e1], f->c[e], w, false);
 				if (nf)
@@ -864,13 +878,15 @@ struct EPA
 				if (expand(pass, w, f->f[e1], f->e[e1], horizon) &&
 					expand(pass, w, f->f[e2], f->e[e2], horizon))
 				{
-					remove(m_hull, f);
-					append(m_stock, f);
+					/* Released in Evaluate: newface reuses released faces, and other visible faces may still link to f */
+					m_visible[m_nvisible++] = f;
 					return (true);
 				}
 			}
+			return (false);
 		}
-		return (false);
+		/* f is visible and already visited: the edge lies inside the visible region, around a vertex w hides */
+		return (true);
 	}
 };
 
