@@ -27,7 +27,8 @@ class btMinkowskiSumShape;
 #define MAX_CONVEX_CAST_EPSILON (SIMD_EPSILON * 10)
 #else
 #define MAX_CONVEX_CAST_ITERATIONS 32
-#define MAX_CONVEX_CAST_EPSILON btScalar(0.0001)
+// squared distance: 1e-4 counted rays passing within 1 cm of a shape as hits
+#define MAX_CONVEX_CAST_EPSILON btScalar(1e-8)
 #endif
 ///Typically the conservative advancement reaches solution in a few iterations, clip it to 32 for degenerate cases.
 ///See discussion about this here https://bulletphysics.orgphpBB2/viewtopic.php?t=565

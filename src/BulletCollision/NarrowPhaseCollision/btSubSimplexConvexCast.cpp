@@ -94,7 +94,9 @@ bool btSubsimplexConvexCast::calcTimeOfImpact(
 				//	x = s + lambda * r;
 				interpolatedTransA.getOrigin().setInterpolate3(fromA.getOrigin(), toA.getOrigin(), lambda);
 				interpolatedTransB.getOrigin().setInterpolate3(fromB.getOrigin(), toB.getOrigin(), lambda);
-				//m_simplexSolver->reset();
+				// The simplex vertices are differences to the point at the old lambda: start a new one, else a ray that
+				// passes near a face converges to a hit on that face's plane, outside the shape
+				m_simplexSolver->reset();
 				//check next line
 				w = supVertexA - supVertexB;
 
