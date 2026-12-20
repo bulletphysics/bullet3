@@ -194,6 +194,15 @@ void btManifoldResult::addContactPoint(const btVector3& normalOnBInWorld, const 
 		(*gContactAddedCallback)(m_manifoldPtr->getContactPoint(insertIndex), obj0Wrap, newPt.m_partId0, newPt.m_index0, obj1Wrap, newPt.m_partId1, newPt.m_index1);
 	}
 
+	// Capture the final normal after the material callback, in manifold order.
+	btManifoldPoint& point = m_manifoldPtr->getContactPoint(insertIndex);
+	if (point.m_localNormalB.isZero())
+	{
+		const btTransform& trA = m_manifoldPtr->getBody0()->getWorldTransform();
+		const btTransform& trB = m_manifoldPtr->getBody1()->getWorldTransform();
+		point.setContactFrame(trA.inverseTimes(trB), trB);
+	}
+
 	if (gContactStartedCallback && isNewCollision)
 	{
 		gContactStartedCallback(m_manifoldPtr);

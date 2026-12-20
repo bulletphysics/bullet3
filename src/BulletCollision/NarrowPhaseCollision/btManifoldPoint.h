@@ -52,7 +52,9 @@ class btManifoldPoint
 {
 public:
 	btManifoldPoint()
-		: m_userPersistentData(0),
+		: m_relativeTransform(btTransform::getIdentity()),
+		  m_localNormalB(0, 0, 0),
+		  m_userPersistentData(0),
 		  m_contactPointFlags(0),
 		  m_appliedImpulse(0.f),
 		  m_prevRHS(0.f),
@@ -74,6 +76,8 @@ public:
 										 m_positionWorldOnB(0,0,0),
 										 m_positionWorldOnA(0,0,0),
 										 m_normalWorldOnB(normal),
+										 m_relativeTransform(btTransform::getIdentity()),
+										 m_localNormalB(0, 0, 0),
 										 m_distance1(distance),
 										 m_combinedFriction(btScalar(0.)),
 										 m_combinedRollingFriction(btScalar(0.)),
@@ -100,12 +104,33 @@ public:
 	{
 	}
 
+	void setContactFrame(const btTransform& relativeTransform, const btTransform& trB)
+	{
+		m_relativeTransform = relativeTransform;
+		m_localNormalB = m_normalWorldOnB * trB.getBasis();
+	}
+
+	bool hasSameRelativeTransform(const btTransform& relativeTransform) const
+	{
+		if (m_relativeTransform.getOrigin().distance2(relativeTransform.getOrigin()) > SIMD_EPSILON)
+			return false;
+		for (int i = 0; i < 3; ++i)
+		{
+			if (m_relativeTransform.getBasis()[i].distance2(relativeTransform.getBasis()[i]) > SIMD_EPSILON)
+				return false;
+		}
+		return true;
+	}
+
 	btVector3 m_localPointA;
 	btVector3 m_localPointB;
 	btVector3 m_positionWorldOnB;
 	///m_positionWorldOnA is redundant information, see getPositionWorldOnA(), but for clarity
 	btVector3 m_positionWorldOnA;
 	btVector3 m_normalWorldOnB;
+	// Pose of B in A and contact normal in B when the contact was generated.
+	btTransform m_relativeTransform;
+	btVector3 m_localNormalB;
 
 	btScalar m_distance1;
 	btScalar m_combinedFriction;

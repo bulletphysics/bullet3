@@ -257,11 +257,29 @@ void btPersistentManifold::refreshContactPoints(const btTransform& trA, const bt
 		   trB.getOrigin().getZ());
 #endif  //DEBUG_PERSISTENCY
 	/// first refresh worldspace positions and distance
+	const btTransform relativeTransform = trA.inverseTimes(trB);
 	for (i = getNumContacts() - 1; i >= 0; i--)
 	{
 		btManifoldPoint& manifoldPoint = m_pointCache[i];
 		manifoldPoint.m_positionWorldOnA = trA(manifoldPoint.m_localPointA);
 		manifoldPoint.m_positionWorldOnB = trB(manifoldPoint.m_localPointB);
+
+		// Restored or directly inserted points have no contact frame yet.
+		if (manifoldPoint.m_localNormalB.isZero())
+		{
+			manifoldPoint.setContactFrame(relativeTransform, trB);
+		}
+		else if (manifoldPoint.hasSameRelativeTransform(relativeTransform))
+		{
+			// A common rigid motion rotates the normal along with both anchors.
+			const btVector3 normal = trB.getBasis() * manifoldPoint.m_localNormalB;
+			if (normal.distance2(manifoldPoint.m_normalWorldOnB) > SIMD_EPSILON)
+			{
+				manifoldPoint.m_normalWorldOnB = normal;
+				manifoldPoint.m_contactPointFlags &= ~BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED;
+			}
+		}
+
 		manifoldPoint.m_distance1 = (manifoldPoint.m_positionWorldOnA - manifoldPoint.m_positionWorldOnB).dot(manifoldPoint.m_normalWorldOnB);
 		manifoldPoint.m_lifeTime++;
 	}
@@ -378,6 +396,7 @@ void btPersistentManifold::deSerialize(const struct btPersistentManifoldDoubleDa
 		pt.m_localPointA.deSerializeDouble(manifoldDataPtr->m_pointCacheLocalPointA[i]);
 		pt.m_localPointB.deSerializeDouble(manifoldDataPtr->m_pointCacheLocalPointB[i]);
 		pt.m_normalWorldOnB.deSerializeDouble(manifoldDataPtr->m_pointCacheNormalWorldOnB[i]);
+		pt.m_localNormalB.setZero();
 		pt.m_distance1 = manifoldDataPtr->m_pointCacheDistance[i];
 		pt.m_combinedContactDamping1 = manifoldDataPtr->m_pointCacheCombinedContactDamping1[i];
 		pt.m_combinedContactStiffness1 = manifoldDataPtr->m_pointCacheCombinedContactStiffness1[i];
@@ -424,6 +443,7 @@ void btPersistentManifold::deSerialize(const struct btPersistentManifoldFloatDat
 		pt.m_localPointA.deSerialize(manifoldDataPtr->m_pointCacheLocalPointA[i]);
 		pt.m_localPointB.deSerialize(manifoldDataPtr->m_pointCacheLocalPointB[i]);
 		pt.m_normalWorldOnB.deSerialize(manifoldDataPtr->m_pointCacheNormalWorldOnB[i]);
+		pt.m_localNormalB.setZero();
 		pt.m_distance1 = manifoldDataPtr->m_pointCacheDistance[i];
 		pt.m_combinedContactDamping1 = manifoldDataPtr->m_pointCacheCombinedContactDamping1[i];
 		pt.m_combinedContactStiffness1 = manifoldDataPtr->m_pointCacheCombinedContactStiffness1[i];
