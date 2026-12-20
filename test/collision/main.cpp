@@ -32,6 +32,7 @@ subject to the following restrictions:
 #include "BulletCollision/NarrowPhaseCollision/btComputeGjkEpaPenetration.h"
 #include "BulletCollision/NarrowPhaseCollision/btGjkEpa3.h"
 #include "BulletCollision/NarrowPhaseCollision/btMprPenetration.h"
+#include "BulletCollision/NarrowPhaseCollision/btPersistentManifold.h"
 
 namespace {
 
@@ -232,6 +233,62 @@ void testSphereSphereDistance(SphereSphereTestMethod method, btScalar abs_error)
 				}
 			}
 		}
+}
+
+TEST(BulletCollisionTest, PersistentContactCommonRotation)
+{
+	btPersistentManifold manifold(0, 0, 0, btScalar(0.02), 0);
+	const btVector3 normal(1, 0, 0);
+	const btScalar depth = btScalar(-0.001);
+	const btTransform a(btQuaternion(btVector3(0, 1, 0), SIMD_HALF_PI), normal * (1 + depth));
+	const btTransform b(btQuaternion(btVector3(1, 0, 0), SIMD_HALF_PI), -normal);
+	manifold.addManifoldPoint(btManifoldPoint(a.invXform(normal * depth), b.invXform(btVector3(0, 0, 0)), normal, depth));
+	manifold.refreshContactPoints(a, b);
+
+	for (int i = 1; i <= 2; ++i)
+	{
+		const btTransform turn(btQuaternion(btVector3(0, 0, 1), i * SIMD_HALF_PI), btVector3(2, 3, 4));
+		manifold.refreshContactPoints(turn * a, turn * b);
+		ASSERT_EQ(1, manifold.getNumContacts());
+		const btManifoldPoint& point = manifold.getContactPoint(0);
+		EXPECT_NEAR(1, point.m_normalWorldOnB.dot(turn.getBasis() * normal), 1e-6);
+		EXPECT_NEAR(depth, point.getDistance(), 1e-6);
+	}
+}
+
+TEST(BulletCollisionTest, PersistentContactIndependentSpin)
+{
+	// Two touching spheres spin through the same angle about their own centers.
+	// Keep the turn small enough that the contact stays within the breaking threshold.
+	btPersistentManifold manifold(0, 0, 0, btScalar(0.02), 0);
+	const btVector3 normal(1, 0, 0);
+	btTransform a(btQuaternion::getIdentity(), normal);
+	btTransform b(btQuaternion::getIdentity(), -normal);
+	manifold.addManifoldPoint(btManifoldPoint(-normal, normal, normal, 0));
+	manifold.refreshContactPoints(a, b);
+
+	const btQuaternion spin(btVector3(0, 0, 1), btScalar(0.005));
+	a.setRotation(spin);
+	b.setRotation(spin);
+	manifold.refreshContactPoints(a, b);
+	ASSERT_EQ(1, manifold.getNumContacts());
+	EXPECT_NEAR(0, manifold.getContactPoint(0).m_normalWorldOnB.distance(normal), 1e-6);
+}
+
+TEST(BulletCollisionTest, PersistentContactRelativeRotation)
+{
+	btPersistentManifold manifold(0, 0, 0, btScalar(0.02), 0);
+	const btVector3 origin(0, 0, 0);
+	const btVector3 normal(0, 1, 0);
+	const btTransform identity = btTransform::getIdentity();
+	manifold.addManifoldPoint(btManifoldPoint(origin, origin, normal, 0));
+	manifold.refreshContactPoints(identity, identity);
+
+	// A small rotation of one body alone should not tilt the surface normal.
+	const btTransform turn(btQuaternion(btVector3(0, 0, 1), btScalar(0.01)));
+	manifold.refreshContactPoints(turn, identity);
+	ASSERT_EQ(1, manifold.getNumContacts());
+	EXPECT_NEAR(0, manifold.getContactPoint(0).m_normalWorldOnB.distance(normal), 1e-6);
 }
 
 TEST(BulletCollisionTest, GjkMPRSphereSphereDistance)

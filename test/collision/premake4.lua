@@ -26,6 +26,7 @@
 	files {
 		"**.cpp",
 		"**.h",
+		"../../src/BulletCollision/NarrowPhaseCollision/btPersistentManifold.cpp",
 		"../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.cpp",
 		"../../src/BulletCollision/NarrowPhaseCollision/btVoronoiSimplexSolver.h",
 
