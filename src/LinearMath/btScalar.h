@@ -555,6 +555,14 @@ SIMD_FORCE_INLINE btScalar btAtan2Fast(btScalar y, btScalar x)
 	btScalar coeff_1 = SIMD_PI / 4.0f;
 	btScalar coeff_2 = 3.0f * coeff_1;
 	btScalar abs_y = btFabs(y);
+	if (x == btScalar(0.0) && abs_y == btScalar(0.0))
+		return btScalar(0.0);
+	const btScalar half_max = SIMD_INFINITY * btScalar(0.5);
+	if (btFabs(x) > half_max || abs_y > half_max)
+	{
+		x *= btScalar(0.5);
+		abs_y *= btScalar(0.5);
+	}
 	btScalar angle;
 	if (x >= 0.0f)
 	{
