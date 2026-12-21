@@ -354,7 +354,7 @@ void readNodeHierarchy(XMLElement* node, btHashMap<btHashString, int>& name2Shap
 
 	///todo(erwincoumans) we probably have to read the elements 'translate', 'scale', 'rotate' and 'matrix' in-order and accumulate them...
 	{
-		for (XMLElement* transElem = node->FirstChildElement("matrix"); transElem; transElem = node->NextSiblingElement("matrix"))
+		for (XMLElement* transElem = node->FirstChildElement("matrix"); transElem; transElem = transElem->NextSiblingElement("matrix"))
 		{
 			if (transElem->GetText())
 			{
@@ -379,7 +379,7 @@ void readNodeHierarchy(XMLElement* node, btHashMap<btHashString, int>& name2Shap
 	}
 
 	{
-		for (XMLElement* transElem = node->FirstChildElement("translate"); transElem; transElem = node->NextSiblingElement("translate"))
+		for (XMLElement* transElem = node->FirstChildElement("translate"); transElem; transElem = transElem->NextSiblingElement("translate"))
 		{
 			if (transElem->GetText())
 			{
@@ -393,7 +393,7 @@ void readNodeHierarchy(XMLElement* node, btHashMap<btHashString, int>& name2Shap
 	}
 	{
 		for (XMLElement* scaleElem = node->FirstChildElement("scale");
-			 scaleElem != NULL; scaleElem = node->NextSiblingElement("scale"))
+			 scaleElem != NULL; scaleElem = scaleElem->NextSiblingElement("scale"))
 		{
 			if (scaleElem->GetText())
 			{
@@ -406,7 +406,7 @@ void readNodeHierarchy(XMLElement* node, btHashMap<btHashString, int>& name2Shap
 	}
 	{
 		for (XMLElement* rotateElem = node->FirstChildElement("rotate");
-			 rotateElem != NULL; rotateElem = node->NextSiblingElement("rotate"))
+			 rotateElem != NULL; rotateElem = rotateElem->NextSiblingElement("rotate"))
 		{
 			if (rotateElem->GetText())
 			{
