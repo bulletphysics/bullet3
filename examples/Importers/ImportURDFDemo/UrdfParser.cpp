@@ -2035,9 +2035,7 @@ bool UrdfParser::mergeFixedLinks(UrdfModel& model, UrdfLink* link, ErrorLogger* 
 				btTransform principal;
 				CalculatePrincipalAxisTransform(masses, transforms, inertiasIn, principal, inertiaOut);
 				link->m_inertia.m_hasLinkLocalFrame = true;
-				link->m_inertia.m_linkLocalFrame.setIdentity();
-				//link->m_inertia.m_linkLocalFrame = principal;
-				link->m_inertia.m_linkLocalFrame.setOrigin(principal.getOrigin());
+				link->m_inertia.m_linkLocalFrame = principal;
 				
 				link->m_inertia.m_ixx = inertiaOut[0];
 				link->m_inertia.m_ixy = 0;
