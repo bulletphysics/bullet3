@@ -1,5 +1,15 @@
+import copy
 import pybullet as p
 import time
+
+
+def _unique_name(name, used_names):
+  candidate = name
+  suffix = 1
+  while candidate in used_names:
+    candidate = "{}_{}".format(name, suffix)
+    suffix += 1
+  return candidate
 
 
 class UrdfInertial(object):
@@ -388,10 +398,28 @@ class UrdfEditor(object):
 
     #combine all links, and add a joint
 
-    for link in childEditor.urdfLinks:
+    childLinks, childJoints = copy.deepcopy((childEditor.urdfLinks, childEditor.urdfJoints))
+    usedLinkNames = {link.link_name for link in self.urdfLinks}
+    reservedLinkNames = usedLinkNames.union(link.link_name for link in childLinks)
+    linkNameMap = {}
+    for link in childLinks:
+      oldName = link.link_name
+      if oldName in usedLinkNames:
+        link.link_name = _unique_name(oldName, reservedLinkNames)
+      linkNameMap[oldName] = link.link_name
+      usedLinkNames.add(link.link_name)
+      reservedLinkNames.add(link.link_name)
       self.linkNameToIndex[link.link_name] = len(self.urdfLinks)
       self.urdfLinks.append(link)
-    for joint in childEditor.urdfJoints:
+    usedJointNames = {joint.joint_name for joint in self.urdfJoints}
+    reservedJointNames = usedJointNames.union(joint.joint_name for joint in childJoints)
+    for joint in childJoints:
+      joint.parent_name = linkNameMap[joint.parent_name]
+      joint.child_name = linkNameMap[joint.child_name]
+      if joint.joint_name in usedJointNames:
+        joint.joint_name = _unique_name(joint.joint_name, reservedJointNames)
+      usedJointNames.add(joint.joint_name)
+      reservedJointNames.add(joint.joint_name)
       self.urdfJoints.append(joint)
     #add a new joint between a particular
 
@@ -427,7 +455,7 @@ class UrdfEditor(object):
 
     joint = UrdfJoint()
     joint.link = childLink
-    joint.joint_name = "joint_dummy1"
+    joint.joint_name = _unique_name("joint_dummy1", usedJointNames)
     joint.joint_type = p.JOINT_REVOLUTE
     joint.joint_lower_limit = 0
     joint.joint_upper_limit = -1
