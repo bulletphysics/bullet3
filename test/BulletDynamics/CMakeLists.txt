@@ -18,6 +18,10 @@ ADD_EXECUTABLE(Test_btKinematicCharacterController test_btKinematicCharacterCont
 
 ADD_TEST(Test_btKinematicCharacterController_PASS Test_btKinematicCharacterController)
 
+ADD_EXECUTABLE(Test_btMultiBodyPlanarJoint test_btMultiBodyPlanarJoint.cpp)
+
+ADD_TEST(Test_btMultiBodyPlanarJoint_PASS Test_btMultiBodyPlanarJoint)
+
 IF (INTERNAL_ADD_POSTFIX_EXECUTABLE_NAMES)
 			SET_TARGET_PROPERTIES(Test_btKinematicCharacterController PROPERTIES  DEBUG_POSTFIX "_Debug")
 			SET_TARGET_PROPERTIES(Test_btKinematicCharacterController PROPERTIES  MINSIZEREL_POSTFIX "_MinsizeRel")
