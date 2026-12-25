@@ -314,7 +314,7 @@ void btMultiBody::setupPlanar(int i,
 
 	//
 	btVector3 vecNonParallelToRotAxis(1, 0, 0);
-	if (rotationAxis.normalized().dot(vecNonParallelToRotAxis) > 0.999)
+	if (btFabs(rotationAxis.normalized().dot(vecNonParallelToRotAxis)) > 0.999)
 		vecNonParallelToRotAxis.setValue(0, 1, 0);
 	//
 
