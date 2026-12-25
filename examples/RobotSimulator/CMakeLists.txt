@@ -1,3 +1,14 @@
+# The demos in this directory link to libraries from Extras. The BUILD_*_EXTRA
+# options are not defined yet on a first configure, and they default to ON.
+IF(NOT BUILD_EXTRAS)
+	RETURN()
+ENDIF()
+FOREACH(EXTRA_OPTION BUILD_BULLET_ROBOTICS_EXTRA BUILD_SERIALIZE_EXTRA BUILD_INVERSE_DYNAMIC_EXTRA)
+	IF(DEFINED ${EXTRA_OPTION} AND NOT ${EXTRA_OPTION})
+		RETURN()
+	ENDIF()
+ENDFOREACH()
+
 INCLUDE_DIRECTORIES( 
 		${BULLET_PHYSICS_SOURCE_DIR}/src
 		${BULLET_PHYSICS_SOURCE_DIR}/examples
