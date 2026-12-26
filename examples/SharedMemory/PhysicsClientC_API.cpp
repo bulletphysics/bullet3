@@ -5,6 +5,7 @@
 #include "Bullet3Common/b3Matrix3x3.h"
 #include "Bullet3Common/b3Transform.h"
 #include "Bullet3Common/b3TransformUtil.h"
+#include "LinearMath/btTransform.h"
 
 #include <string.h>
 #include "SharedMemoryCommands.h"
@@ -1412,7 +1413,8 @@ B3_SHARED_API int b3GetLinkState(b3PhysicsClientHandle physClient, b3SharedMemor
 
 	if (status->m_sendActualStateArgs.m_stateDetails != NULL && (bodyIndex >= 0) && (linkIndex >= 0) && linkIndex < numLinks)
 	{
-		b3Transform wlf, com, inertial;
+		// Match the simulation precision when removing the local inertial frame.
+		btTransform wlf, com, inertial;
 
 		for (int i = 0; i < 3; ++i)
 		{
@@ -1426,16 +1428,16 @@ B3_SHARED_API int b3GetLinkState(b3PhysicsClientHandle physClient, b3SharedMemor
 			state->m_worldOrientation[i] = status->m_sendActualStateArgs.m_stateDetails->m_linkState[7 * linkIndex + 3 + i];
 			state->m_localInertialOrientation[i] = status->m_sendActualStateArgs.m_stateDetails->m_linkLocalInertialFrames[7 * linkIndex + 3 + i];
 		}
-		com.setOrigin(b3MakeVector3(state->m_worldPosition[0], state->m_worldPosition[1], state->m_worldPosition[2]));
-		com.setRotation(b3Quaternion(state->m_worldOrientation[0], state->m_worldOrientation[1], state->m_worldOrientation[2], state->m_worldOrientation[3]));
-		inertial.setOrigin(b3MakeVector3(state->m_localInertialPosition[0], state->m_localInertialPosition[1], state->m_localInertialPosition[2]));
-		inertial.setRotation(b3Quaternion(state->m_localInertialOrientation[0], state->m_localInertialOrientation[1], state->m_localInertialOrientation[2], state->m_localInertialOrientation[3]));
+		com.setOrigin(btVector3(state->m_worldPosition[0], state->m_worldPosition[1], state->m_worldPosition[2]));
+		com.setRotation(btQuaternion(state->m_worldOrientation[0], state->m_worldOrientation[1], state->m_worldOrientation[2], state->m_worldOrientation[3]));
+		inertial.setOrigin(btVector3(state->m_localInertialPosition[0], state->m_localInertialPosition[1], state->m_localInertialPosition[2]));
+		inertial.setRotation(btQuaternion(state->m_localInertialOrientation[0], state->m_localInertialOrientation[1], state->m_localInertialOrientation[2], state->m_localInertialOrientation[3]));
 		wlf = com * inertial.inverse();
 		for (int i = 0; i < 3; ++i)
 		{
 			state->m_worldLinkFramePosition[i] = wlf.getOrigin()[i];
 		}
-		b3Quaternion wlfOrn = wlf.getRotation();
+		btQuaternion wlfOrn = wlf.getRotation();
 		for (int i = 0; i < 4; ++i)
 		{
 			state->m_worldLinkFrameOrientation[i] = wlfOrn[i];

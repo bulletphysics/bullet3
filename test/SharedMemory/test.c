@@ -199,6 +199,7 @@ void testSharedMemory(b3PhysicsClientHandle sm)
 			int statusType;
 			b3SharedMemoryCommandHandle command = b3RequestActualStateCommandInit(sm, bodyIndex);
 			b3SharedMemoryStatusHandle statusHandle;
+			b3RequestActualStateCommandComputeForwardKinematics(command, 1);
 			statusHandle = b3SubmitClientCommandAndWaitStatus(sm, command);
 			statusType = b3GetStatusType(statusHandle);
 			ASSERT_EQ(statusType, CMD_ACTUAL_STATE_UPDATE_COMPLETED);
@@ -210,6 +211,20 @@ void testSharedMemory(b3PhysicsClientHandle sm)
 									   0, 0, 0, 0);
 				ASSERT_EQ(posVarCount, 15);
 				ASSERT_EQ(dofCount, 14);
+#ifdef ENABLE_GTEST
+				// The right leg is fixed to the base with a rotated and offset inertial frame.
+				struct b3LinkState leg;
+#ifdef BT_USE_DOUBLE_PRECISION
+				const double tolerance = 1e-12;
+#else
+				const double tolerance = 1e-6;
+#endif
+				ASSERT_GE(sensorJointIndexRight, 0);
+				ASSERT_EQ(b3GetLinkState(sm, statusHandle, sensorJointIndexRight, &leg), 1);
+				EXPECT_NEAR(leg.m_worldLinkFramePosition[0], startPosX + 0.22, tolerance);
+				EXPECT_NEAR(leg.m_worldLinkFramePosition[2], startPosZ + 0.25, tolerance);
+				EXPECT_NEAR(leg.m_worldLinkFrameOrientation[1], 0, tolerance);
+#endif
 			}
 		}
 
