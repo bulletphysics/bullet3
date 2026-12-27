@@ -8,6 +8,20 @@ CPU and CUDA physics, native training and inference, and rendering.
 For Python, start with the [Metamorphysics Quickstart Guide](https://github.com/bulletphysics/metamorphysics/blob/main/docs/quickstart.md).
 For the robotics experiments behind the engine, read [Metamorphysics: A GPU Physics Engine for Real2Sim2Real Robotics](https://arxiv.org/abs/2612.29337).
 
+If you use Bullet 4 in your research, please cite:
+
+```bibtex
+@misc{coumans2026metamorphysicsgpuphysicsengine,
+      title={Metamorphysics: A GPU Physics Engine for Real2Sim2Real Robotics},
+      author={Erwin Coumans and Eric Heiden and Stan Birchfield},
+      year={2026},
+      eprint={2612.29337},
+      archivePrefix={arXiv},
+      primaryClass={cs.RO},
+      url={https://arxiv.org/abs/2612.29337},
+}
+```
+
 The paper's hardware experiments and live parallel robot twin are not included
 in this release yet. The examples below run in simulation.
 
