@@ -20,6 +20,22 @@ You can **train a PPO policy and run inference directly in C++** on either backe
 [Tiny Differentiable Simulator](https://github.com/bulletphysics/tiny-differentiable-simulator) (TDS).
 TDS supplies the C++ dynamics, kernel generator and cooperative Newton kernels.
 
+## Citation
+
+If you use Bullet 4 in your research, please cite:
+
+```bibtex
+@misc{coumans2026metamorphysicsgpuphysicsengine,
+      title={Metamorphysics: A GPU Physics Engine for Real2Sim2Real Robotics},
+      author={Erwin Coumans and Eric Heiden and Stan Birchfield},
+      year={2026},
+      eprint={2612.29337},
+      archivePrefix={arXiv},
+      primaryClass={cs.RO},
+      url={https://arxiv.org/abs/2612.29337},
+}
+```
+
 ## Build and run
 
 Use CMake 3.24 or newer and a C++17 compiler. The default build also needs the CUDA toolkit.
