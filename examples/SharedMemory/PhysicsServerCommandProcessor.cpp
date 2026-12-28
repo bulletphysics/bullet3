@@ -2428,7 +2428,12 @@ struct ProgrammaticUrdfInterface : public URDFImporterInterface
 				jointType = URDFSphericalJoint;
 				break;
 			}
-			//case	ePlanarType:
+			case ePlanarType:
+			{
+				isValid = true;
+				jointType = URDFPlanarJoint;
+				break;
+			}
 			//case	eFixedType:
 			//case ePoint2PointType:
 			//case eGearType:
