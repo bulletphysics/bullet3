@@ -44,6 +44,25 @@ class TestPybulletMethods(unittest.TestCase):
     self.assertLess(vel[1][2], 1e-10)
     p.disconnect()
 
+  def test_createMultiBody_planar_joint(self):
+    import pybullet as p
+    p.connect(p.DIRECT)
+    box = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.1, 0.2, 0.3])
+    body = p.createMultiBody(baseMass=0,
+                             linkMasses=[2.5],
+                             linkCollisionShapeIndices=[box],
+                             linkVisualShapeIndices=[-1],
+                             linkPositions=[[0, 0, 1]],
+                             linkOrientations=[[0, 0, 0, 1]],
+                             linkInertialFramePositions=[[0, 0, 0]],
+                             linkInertialFrameOrientations=[[0, 0, 0, 1]],
+                             linkParentIndices=[0],
+                             linkJointTypes=[p.JOINT_PLANAR],
+                             linkJointAxis=[[0, 0, 1]])
+    self.assertEqual(p.getJointInfo(body, 0)[2], p.JOINT_PLANAR)
+    self.assertAlmostEqual(p.getDynamicsInfo(body, 0)[0], 2.5)
+    p.disconnect()
+
 
 class TestPybulletJacobian(unittest.TestCase):
 
