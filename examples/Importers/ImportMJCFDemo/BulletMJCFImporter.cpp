@@ -1092,6 +1092,13 @@ struct BulletMJCFImporterInternalData
 		{
 			linkPtr->m_name = namePtr;
 		}
+		// m_links is keyed by name. Inserting a name that is already there replaces
+		// that link without growing the map, leaving the returned index out of range.
+		for (int suffix = 1; modelPtr->m_links.find(linkPtr->m_name.c_str()); suffix++)
+		{
+			sprintf(linkn, "link%d_%d_%d", modelIndex, orgChildLinkIndex, suffix);
+			linkPtr->m_name = linkn;
+		}
 		linkPtr->m_linkIndex = orgChildLinkIndex;
 		modelPtr->m_links.insert(linkPtr->m_name.c_str(), linkPtr);
 
@@ -1136,6 +1143,10 @@ struct BulletMJCFImporterInternalData
 
 		btTransform linkTransform = parseTransform(link_xml, logger);
 		UrdfLink* linkPtr = getLink(modelIndex, orgChildLinkIndex);
+		if (bodyName && linkPtr->m_name != bodyName)
+		{
+			logger->reportWarning((sourceFileLocation(link_xml) + ": body name '" + bodyName + "' is already used, renamed to '" + linkPtr->m_name + "'").c_str());
+		}
 
 		bool massDefined = false;
 

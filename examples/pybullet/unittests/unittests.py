@@ -1,3 +1,6 @@
+import os
+import shutil
+import tempfile
 import unittest
 import pybullet
 import time
@@ -117,6 +120,37 @@ class TestPybulletJacobian(unittest.TestCase):
       assert (allclose(dot(jac_t, mvel), link_vt))
       assert (allclose(dot(jac_r, mvel), link_vr))
     p.disconnect()
+
+
+class TestLoadMJCF(unittest.TestCase):
+
+  def numJointsPerBody(self, outer, inner):
+    xml = """<mujoco><worldbody>
+  <body name="%s">
+    <joint name="j1" type="hinge" axis="0 0 1"/>
+    <geom type="box" size="0.1 0.1 0.1"/>
+    <body name="%s">
+      <joint name="j2" type="hinge" axis="0 0 1"/>
+      <geom type="sphere" size="0.1"/>
+    </body>
+  </body>
+</worldbody></mujoco>""" % (outer, inner)
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "bodies.xml")
+    with open(path, "w") as f:
+      f.write(xml)
+    pybullet.connect(pybullet.DIRECT)
+    try:
+      return [pybullet.getNumJoints(body) for body in pybullet.loadMJCF(path)]
+    finally:
+      pybullet.disconnect()
+      shutil.rmtree(directory)
+
+  def test_duplicate_body_names(self):
+    expected = self.numJointsPerBody("a", "b")
+    self.assertEqual(self.numJointsPerBody("a", "a"), expected)
+    # "link0_1" is the name generated for the first unnamed joint link.
+    self.assertEqual(self.numJointsPerBody("link0_1", "b"), expected)
 
 
 if __name__ == '__main__':
