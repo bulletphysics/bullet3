@@ -7,6 +7,13 @@
 Bullet 4 simulates rigid bodies, articulated robots and deformables on CUDA or a multithreaded CPU.
 You can **train a PPO policy and run inference directly in C++** on either backend, without Python or PyTorch.
 
+Check out this 400x training speed-up for [Isaac Lab/UWLab 16M Nut/Bolt threading](https://github.com/metamorphysics/mmp_sgs_uwlab) or a 10x training speed-up for [MimicKit here](https://github.com/metamorphysics/mmp_mimickit).
+
+You can run the new example browser locally or online: [https://metamorphysics.ai/browser](https://metamorphysics.ai/browser).
+
+<img width="1200" height="630" alt="HaXzUEGaIAAe58o" src="https://github.com/user-attachments/assets/d9ebab09-f7d5-4dc9-9ad9-6cd8340de14f" />
+
+
 | Start here | What it provides |
 |---|---|
 | [Physics engine](src/bullet4/) | Collision detection, contacts, joints, Featherstone dynamics, classic PGS, TGS, soft-step, DVI and coupled primal Newton. The core avoids STL containers, RTTI and exceptions. |
