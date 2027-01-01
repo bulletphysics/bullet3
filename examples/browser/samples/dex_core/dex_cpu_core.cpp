@@ -10,16 +10,17 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "dex_bundle.h"
-#include "dex_cpu_shim.h"
 #include "dex_eval_api.h"
 #include "dex_npz.h"
 #include "dex_tds_api.h"
+#include "dex_cpu_shim.h"
 
 namespace dex_cpu_shim {
 thread_local dim3 threadIdx{0, 0, 0};

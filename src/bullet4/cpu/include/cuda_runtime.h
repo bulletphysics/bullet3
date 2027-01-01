@@ -391,13 +391,36 @@ inline float fminf(float a, float b) { return (a < b || b != b) ? a : b; }
 inline float fmaxf(float a, float b) { return (a > b || b != b) ? a : b; }
 inline double fmin(double a, double b) { return (a < b || b != b) ? a : b; }
 inline double fmax(double a, double b) { return (a > b || b != b) ? a : b; }
+//	Keep __sinf..__powf and sincosf out of the global namespace on glibc: <math.h> declares them
+//	extern "C" noexcept(true), and redeclaring them at global scope without noexcept is a hard error in Clang.
+#if defined(B4_CROSS_PLATFORM_DETERMINISTIC)
+inline float __sinf(float x) { return ::b4_det_math::sinf(x); }
+inline float __cosf(float x) { return ::b4_det_math::cosf(x); }
+inline float __expf(float x) { return ::b4_det_math::expf(x); }
+inline float __logf(float x) { return ::b4_det_math::logf(x); }
+inline float __powf(float a, float b) { return ::b4_det_math::powf(a, b); }
+inline void sincosf(float x, float* s, float* c) { ::b4_det_math::sincosf(x, s, c); }
+#else
+inline float __sinf(float x) { return sinf(x); }
+inline float __cosf(float x) { return cosf(x); }
+inline float __expf(float x) { return expf(x); }
+inline float __logf(float x) { return logf(x); }
+inline float __powf(float a, float b) { return powf(a, b); }
+inline void sincosf(float x, float* s, float* c) { *s = sinf(x); *c = cosf(x); }
+#endif
 }  // namespace mmp_cpu
 namespace b4_cuda
 {
+using ::mmp_cpu::__cosf;
+using ::mmp_cpu::__expf;
+using ::mmp_cpu::__logf;
+using ::mmp_cpu::__powf;
+using ::mmp_cpu::__sinf;
 using ::mmp_cpu::fmax;
 using ::mmp_cpu::fmaxf;
 using ::mmp_cpu::fmin;
 using ::mmp_cpu::fminf;
+using ::mmp_cpu::sincosf;
 #if defined(B4_CROSS_PLATFORM_DETERMINISTIC)
 using ::b4_det_math::acosf;
 using ::b4_det_math::asinf;
@@ -407,7 +430,6 @@ using ::b4_det_math::cosf;
 using ::b4_det_math::expf;
 using ::b4_det_math::logf;
 using ::b4_det_math::powf;
-using ::b4_det_math::sincosf;
 using ::b4_det_math::sinf;
 using ::b4_det_math::tanf;
 #endif
@@ -425,22 +447,14 @@ inline float rsqrtf(float x) { return 1.f / sqrtf(x); }
 inline double rsqrt(double x) { return 1.0 / sqrt(x); }
 inline float __frsqrt_rn(float x) { return 1.f / sqrtf(x); }
 inline float __fdividef(float a, float b) { return a / b; }
-#if defined(B4_CROSS_PLATFORM_DETERMINISTIC)
-inline float __sinf(float x) { return ::b4_det_math::sinf(x); }
-inline float __cosf(float x) { return ::b4_det_math::cosf(x); }
-inline float __expf(float x) { return ::b4_det_math::expf(x); }
-inline float __logf(float x) { return ::b4_det_math::logf(x); }
-inline float __powf(float a, float b) { return ::b4_det_math::powf(a, b); }
 inline float __saturatef(float x) { return x < 0.f ? 0.f : (x > 1.f ? 1.f : x); }
-inline void sincosf(float x, float* s, float* c) { ::b4_det_math::sincosf(x, s, c); }
-#else
-inline float __sinf(float x) { return sinf(x); }
-inline float __cosf(float x) { return cosf(x); }
-inline float __expf(float x) { return expf(x); }
-inline float __logf(float x) { return logf(x); }
-inline float __powf(float a, float b) { return powf(a, b); }
-inline float __saturatef(float x) { return x < 0.f ? 0.f : (x > 1.f ? 1.f : x); }
-inline void sincosf(float x, float* s, float* c) { *s = sinf(x); *c = cosf(x); }
+#if !defined(__GLIBC__)
+using ::mmp_cpu::__cosf;
+using ::mmp_cpu::__expf;
+using ::mmp_cpu::__logf;
+using ::mmp_cpu::__powf;
+using ::mmp_cpu::__sinf;
+using ::mmp_cpu::sincosf;
 #endif
 //	Directed rounding: the exact difference (in double) rounded up or down to a float.
 inline float __fsub_ru(float a, float b)

@@ -23,6 +23,7 @@ Two mechanical notes:
 #include "bullet4/common/array.h"
 #include "bullet4/cpu/simd8.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include "primitive_contacts_cuda.h"  //	(concaveSphereContactCpu, for concaveHullContactsCpu)
 #include "sat_gauss_map.h"

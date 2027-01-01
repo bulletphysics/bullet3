@@ -14,7 +14,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Core engineering rules lint
         run: python3 src/lint_core.py
 
@@ -28,29 +28,34 @@ jobs:
             cc: gcc
             cxx: g++
             extra_flags: ""
+            jobs: 4
           - name: linux-clang-avx2
             os: ubuntu-latest
             cc: clang
             cxx: clang++
             extra_flags: ""
+            jobs: 4
           - name: linux-gcc-scalar
             os: ubuntu-latest
             cc: gcc
             cxx: g++
             extra_flags: "-DB4_CPU_ARCH= -DB4_CPU_DISABLE_SIMD=ON"
+            jobs: 4
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             cc: clang
             cxx: clang++
             extra_flags: ""
+            jobs: 2
           - name: windows-msvc
             os: windows-latest
             cc: ""
             cxx: ""
             extra_flags: ""
+            jobs: 2
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Configure
         shell: bash
         run: |
@@ -63,7 +68,7 @@ jobs:
             $COMPILER_FLAGS ${{ matrix.extra_flags }}
       - name: Build
         shell: bash
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       - name: Run tests & verify cross-platform hashes
         shell: bash
         run: |
