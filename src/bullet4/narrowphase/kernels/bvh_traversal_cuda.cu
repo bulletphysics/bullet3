@@ -328,7 +328,7 @@ void bvhTraversalKernel(int blocks, int blockSize, const b4_cuInt4* pairs, const
 	if (midphase != B4_COMPOUND_MIDPHASE_LEGACY)
 	{
 		B4_CU_SPECULATIVE_FROM_DEVICE(spec);
-		constexpr int kChunk = 64;
+		static constexpr int kChunk = 64;
 		const size_t numChunks = (size_t)(actualPairs + kChunk - 1) / kChunk;
 		struct BvhChunkScratch
 		{
