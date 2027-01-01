@@ -59,15 +59,15 @@ static inline int __popc(unsigned x)
 	x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
 	return int((((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
 }
-static inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
-static inline float sinpif(float x)
+static inline float wuji_rsqrtf(float x) { return 1.0f / std::sqrt(x); }
+static inline float wuji_sinpif(float x)
 {
 	const double r = double(x) - std::rint(double(x));
 	const int k = int(std::rint(double(x))) & 1;
 	const double s = std::sin(r * 3.14159265358979323846);
 	return float(k ? -s : s);
 }
-static inline float cospif(float x)
+static inline float wuji_cospif(float x)
 {
 	const double r = double(x) - std::rint(double(x));
 	const int k = int(std::rint(double(x))) & 1;
@@ -112,3 +112,17 @@ using std::isfinite;
 using std::isnan;
 using std::isinf;
 using std::signbit;
+
+// Avoid ambiguity with glibc 2.41+ C23 <math.h> declarations of rsqrtf, sinpif, cospif.
+#ifdef rsqrtf
+#undef rsqrtf
+#endif
+#define rsqrtf(x) wuji_shim::wuji_rsqrtf((x))
+#ifdef sinpif
+#undef sinpif
+#endif
+#define sinpif(x) wuji_shim::wuji_sinpif((x))
+#ifdef cospif
+#undef cospif
+#endif
+#define cospif(x) wuji_shim::wuji_cospif((x))

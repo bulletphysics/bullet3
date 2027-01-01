@@ -56,7 +56,7 @@ using std::sinf;
 using std::sqrtf;
 using std::tanhf;
 
-inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
+inline float dex_rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 inline void dex_sincosf(float x, float* s, float* c) {
   *s = std::sin(x);
   *c = std::cos(x);
@@ -100,7 +100,6 @@ using dex_cpu_shim::floorf;
 using dex_cpu_shim::fmaxf;
 using dex_cpu_shim::fminf;
 using dex_cpu_shim::isfinite;
-using dex_cpu_shim::rsqrtf;
 using dex_cpu_shim::sinf;
 using dex_cpu_shim::sqrtf;
 using dex_cpu_shim::tanhf;
@@ -108,6 +107,11 @@ using dex_cpu_shim::threadIdx;
 using dex_cpu_shim::__ffs;
 using dex_cpu_shim::__float_as_uint;
 using dex_cpu_shim::__uint_as_float;
+
+#ifdef rsqrtf
+#undef rsqrtf
+#endif
+#define rsqrtf(x) dex_cpu_shim::dex_rsqrtf((x))
 
 #ifdef sincosf
 #undef sincosf

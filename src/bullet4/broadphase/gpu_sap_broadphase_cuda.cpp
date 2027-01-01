@@ -580,7 +580,7 @@ void b4_GpuSapBroadphaseCUDA::calculateOverlappingPairs(int maxPairs)
 		const int axis2 = (axis + 2) % 3;
 		if (numSmall >= 256 && mmp_cpu::hardwareThreads() > 1)
 		{
-			constexpr int kSapChunk = 64;
+			static constexpr int kSapChunk = 64;
 			const size_t numChunks = (size_t)(numSmall + kSapChunk - 1) / kSapChunk;
 			static thread_local b4_Array<b4_Array<b4_cuInt4>> chunkPairs;
 			if (chunkPairs.size() < numChunks)

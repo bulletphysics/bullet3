@@ -25,12 +25,12 @@ public:
 	void setOn(bool enabled);
 
 	// Called every frame while Microduck downhill ski is active:
-	//   far:  fraction down the hill [0, 1] (scales tempo 112 -> 172 BPM, layers instruments, key-shifts > 0.75)
+	//   hillProgress: fraction down the hill [0, 1] (scales tempo 112 -> 172 BPM, layers instruments, key-shifts > 0.75)
 	//   down: true while the duck lies in the snow (muffles the soundtrack through a 420 Hz lowpass)
 	//   left: seconds remaining on the clock (adds countdown ticks below 6 s)
 	//   over: true once the run has ended
 	//   play: true when the tune should be audible (subject to on())
-	void tell(double far, bool down, double left, bool over, bool play);
+	void tell(double hillProgress, bool down, double left, bool over, bool play);
 
 	// UI sound effects: "click" (spinner letter), "lock" (letter chosen), "done" (initials/finish fanfare).
 	void click(const char* what);

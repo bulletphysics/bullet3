@@ -732,7 +732,7 @@ int b4_DynamicAabbTree::updateFromAabbs(const b4_SapAabbCUDA* allAabbs, const in
 
 	// Parallel lock-free leaf update: only writes leaf AABB + kMovedBit (refit() propagates
 	// kMovedBit up ancestors in one linear backwards pass with zero atomic contention!).
-	constexpr int kChunk = 1024;
+	static constexpr int kChunk = 1024;
 	const size_t numChunks = size_t((count + kChunk - 1) / kChunk);
 	b4_Array<int> chunkChanged(numChunks, 0);
 	struct Ctx
@@ -1051,7 +1051,7 @@ int b4_DynamicAabbTree::findSelfPairs(b4_cuInt4* outPairs, int maxPairs, bool mo
 	const int numSibs = int(m_siblings.size());
 	if (numSibs == 0) return 0;
 
-	constexpr int kChunk = 64;
+	static constexpr int kChunk = 64;
 	const size_t numChunks = size_t((numSibs + kChunk - 1) / kChunk);
 	if (m_chunkPairs.size() < numChunks) m_chunkPairs.resize(numChunks);
 

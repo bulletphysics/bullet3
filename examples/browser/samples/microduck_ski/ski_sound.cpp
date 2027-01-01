@@ -21,6 +21,12 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #elif defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #elif defined(__linux__)
@@ -390,7 +396,7 @@ struct Engine
 	Compressor comp;
 
 	std::mutex mu;
-	double far = 0.0;
+	double hillProgress = 0.0;
 	bool down = false;
 	double left = 99.0;
 	bool over = false;
@@ -523,7 +529,7 @@ struct Engine
 		std::vector<int> clicks;
 		{
 			std::lock_guard<std::mutex> lk(mu);
-			farNow = far;
+			farNow = hillProgress;
 			downNow = down;
 			leftNow = left;
 			overNow = over;
@@ -892,11 +898,11 @@ void Sound::setOn(bool enabled)
 	if (m_impl) m_impl->engine.on.store(enabled);
 }
 
-void Sound::tell(double far, bool down, double left, bool over, bool play)
+void Sound::tell(double hillProgress, bool down, double left, bool over, bool play)
 {
 	if (!m_impl) return;
 	std::lock_guard<std::mutex> lk(m_impl->engine.mu);
-	m_impl->engine.far = std::clamp(far, 0.0, 1.0);
+	m_impl->engine.hillProgress = std::clamp(hillProgress, 0.0, 1.0);
 	m_impl->engine.down = down;
 	m_impl->engine.left = left;
 	m_impl->engine.over = over;
