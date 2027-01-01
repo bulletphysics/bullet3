@@ -391,8 +391,11 @@ inline float fminf(float a, float b) { return (a < b || b != b) ? a : b; }
 inline float fmaxf(float a, float b) { return (a > b || b != b) ? a : b; }
 inline double fmin(double a, double b) { return (a < b || b != b) ? a : b; }
 inline double fmax(double a, double b) { return (a > b || b != b) ? a : b; }
-//	Keep __sinf..__powf and sincosf out of the global namespace on glibc: <math.h> declares them
-//	extern "C" noexcept(true), and redeclaring them at global scope without noexcept is a hard error in Clang.
+//	Keep __sinf..__powf, sincosf, rsqrtf, and rsqrt out of the global namespace on glibc:
+//	<math.h> (and C23 glibc 2.41+ for rsqrt/rsqrtf) declares them extern "C" noexcept(true),
+//	and redeclaring them at global scope without noexcept is a hard error in Clang.
+inline float rsqrtf(float x) { return 1.f / sqrtf(x); }
+inline double rsqrt(double x) { return 1.0 / sqrt(x); }
 #if defined(B4_CROSS_PLATFORM_DETERMINISTIC)
 inline float __sinf(float x) { return ::b4_det_math::sinf(x); }
 inline float __cosf(float x) { return ::b4_det_math::cosf(x); }
@@ -420,6 +423,8 @@ using ::mmp_cpu::fmax;
 using ::mmp_cpu::fmaxf;
 using ::mmp_cpu::fmin;
 using ::mmp_cpu::fminf;
+using ::mmp_cpu::rsqrt;
+using ::mmp_cpu::rsqrtf;
 using ::mmp_cpu::sincosf;
 #if defined(B4_CROSS_PLATFORM_DETERMINISTIC)
 using ::b4_det_math::acosf;
@@ -443,8 +448,6 @@ inline unsigned int min(int a, unsigned int b) { return min((unsigned int)a, b);
 inline unsigned int max(unsigned int a, int b) { return max(a, (unsigned int)b); }
 inline unsigned int max(int a, unsigned int b) { return max((unsigned int)a, b); }
 
-inline float rsqrtf(float x) { return 1.f / sqrtf(x); }
-inline double rsqrt(double x) { return 1.0 / sqrt(x); }
 inline float __frsqrt_rn(float x) { return 1.f / sqrtf(x); }
 inline float __fdividef(float a, float b) { return a / b; }
 inline float __saturatef(float x) { return x < 0.f ? 0.f : (x > 1.f ? 1.f : x); }
@@ -454,6 +457,8 @@ using ::mmp_cpu::__expf;
 using ::mmp_cpu::__logf;
 using ::mmp_cpu::__powf;
 using ::mmp_cpu::__sinf;
+using ::mmp_cpu::rsqrt;
+using ::mmp_cpu::rsqrtf;
 using ::mmp_cpu::sincosf;
 #endif
 //	Directed rounding: the exact difference (in double) rounded up or down to a float.
