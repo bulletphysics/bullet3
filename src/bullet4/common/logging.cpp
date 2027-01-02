@@ -146,11 +146,11 @@ void b4_LeaveProfileZone()
 
 void b4_SetCustomEnterProfileZoneFunc(b4_EnterProfileZoneFunc* enterFunc)
 {
-	b4_s_enterFunc = enterFunc;
+	b4_s_enterFunc = enterFunc ? enterFunc : b4_EnterProfileZoneDefault;
 }
 void b4_SetCustomLeaveProfileZoneFunc(b4_LeaveProfileZoneFunc* leaveFunc)
 {
-	b4_s_leaveFunc = leaveFunc;
+	b4_s_leaveFunc = leaveFunc ? leaveFunc : b4_LeaveProfileZoneDefault;
 }
 int b4_HasCustomProfileZoneFunc()
 {

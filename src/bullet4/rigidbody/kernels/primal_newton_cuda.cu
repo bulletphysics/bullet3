@@ -17,12 +17,15 @@
 #include "bullet4/parallel/cuda_graph_region_cuda.h"
 #include "bullet4/rigidbody/kernels/spatial_cuda.h"
 #include "dvi_solver_cuda.h"
+#include "bullet4/common/array.h"
+#include "bullet4/common/logging.h"
 #include "bullet4/common/status.h"
 #include "bullet4/shared/quat.h"
 #include "bullet4/shared/launch.h"
 #include <cmath>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 
 namespace b4_cuda { namespace primal {
 using namespace b4_cuda;
@@ -34,66 +37,140 @@ using ArtTables = b4_cuda::articulation::Tables;
 using ArtType = b4_cuda::articulation::Type;
 using ArtInstance = b4_cuda::articulation::Instance;
 
-struct Point
+enum ManifoldFlags
 {
-	int a, b;
-	int instA, linkA, instB, linkB;
-	float mu, weight;
-	F ra, rb, n, t, s;
-	F worldPoint;
-	F bias, gap, slope;
+	kDynA = 1,
+	kDynB = 2,
+	kRobotA = 4,
+	kRobotB = 8,
 };
 
 struct State
 {
-	float norm, previous, initial, curvature, threshold;
+	float norm[2], initial, curvature[2], threshold;
 	float linear, quadratic, deriv, hess, alpha, lo, hi;
-	bool done, solved, accepted;
+	bool done, solved[2], accepted;
 };
+
+// SoA per-manifold contact storage (1 entry per contact manifold, up to 4 compacted points).
+// All float4 planes live in one contiguous buffer with stride rounded up to 32 (512-byte aligned):
+//   [0]      n          normal (xyz)
+//   [1]      t          first tangent (xyz); s = cross(n, t) recomputed on the fly
+//   [2..5]   ra[0..3]   lever arm on A (or point - robotOriginA) in xyz, mu in w
+//   [6..9]   rb[0..3]   lever arm on B (or point - robotOriginB) in xyz, weight in w
+//   [10..13] bias[0..3] 4-edge pyramid bias (only read in rows<Gradient>)
+//   [14..17] gap[0..3]  4-edge pyramid gap (written in Gradient, read in Line)
+//   [18..21] slope[0..3] 4-edge pyramid slope (written in lineSlope, read in Line)
+//   [22]     lineWeight weights of the up to 4 compacted points in xyzw (0 past count)
+constexpr int kFloatPlanes = 23;
 
 struct Work
 {
-	int nb, np;
+	int nb, nm, stride;
+	const int* numContacts;  // optional device/host valid manifold count (clamped to nm)
 	V *x, *velocity, *gradient, *residual, *direction, *product, *step;
 	State* state;
-	Point* points;
+	int4* header;            // {a, b, count, flags}
+	unsigned int* activeMask;  // 16-bit bitmask of active pyramid edges (4 bits per point)
+	F *n, *t, *ra, *rb, *bias, *gap, *slope, *lineWeight;
 	b4_RigidBodyCL* bodies;
 	const BodyInertia* inertia;
 	// Coupled reduced-coordinate articulations (nr == 0 when none are present).
 	int nr, nd, maxBodies;
 	ArtTables art;
+	int4* robotHeader;  // {instA, linkA, instB, linkB} (only allocated when nr > 0)
 	const int* dofOffsets;
 	float *rx, *rvel, *rgrad, *rres, *rdir, *rprod, *rstep, *rminvr;
 	spatial::Vec* rz;  // nr * maxBodies scratch for O(n) ABA M^-1
 };
 
+__device__ __forceinline__ int activeManifolds(const Work& w)
+{
+	int limit = w.numContacts ? *w.numContacts : w.nm;
+	if (limit < 0) limit = 0;
+	if (limit > w.nm) limit = w.nm;
+	return limit;
+}
 __device__ __forceinline__ bool isProxy(const Work& w, int body)
 {
 	return w.nr > 0 && w.art.bodyLinks && body < w.art.numBodies && w.art.bodyLinks[body].x >= 0;
 }
-__device__ V plus(V a, V b, float t) { return {a.linear + b.linear*t, a.angular + b.angular*t}; }
-__device__ float dot(V a, V b) { return b4_cuDot3F4(a.linear,b.linear) + b4_cuDot3F4(a.angular,b.angular); }
-__device__ V applyInverse(const Work& w, int i, V v)
+__device__ __forceinline__ V plus(V a, V b, float t) { return {a.linear + b.linear*t, a.angular + b.angular*t}; }
+__device__ __forceinline__ float dot(V a, V b) { return b4_cuDot3F4(a.linear,b.linear) + b4_cuDot3F4(a.angular,b.angular); }
+__device__ __forceinline__ V applyInverse(const Work& w, int i, V v)
 {
 	if (isProxy(w, i)) return {};
 	const auto& m = w.inertia[i].m_invInertiaWorld.m_row;
 	return {v.linear*w.bodies[i].m_invMass, b4_cuMakeFloat4(b4_cuDot3F4(m[0],v.angular),
 		b4_cuDot3F4(m[1],v.angular), b4_cuDot3F4(m[2],v.angular))};
 }
-__device__ void add(F& a, F b)
+__device__ __forceinline__ void add(F& a, F b)
 {
 	atomicAdd(&a.x,b.x); atomicAdd(&a.y,b.y); atomicAdd(&a.z,b.z);
 }
-__device__ F relative(const Point& p, V a, V b)
+__device__ __forceinline__ F project(F n, F t, F s, float mu, F v)
 {
-	return a.linear - b.linear + b4_cuCross3(a.angular,p.ra) - b4_cuCross3(b.angular,p.rb);
+	float vn = b4_cuDot3F4(n,v);
+	float vt = mu*b4_cuDot3F4(t,v), vs = mu*b4_cuDot3F4(s,v);
+	return b4_cuMakeFloat4(vn+vt,vn-vt,vn+vs,vn-vs);
 }
-__device__ F project(const Point& p, F v)
+
+#ifndef B4_CPU
+__device__ __forceinline__ float warpReduceSum(float v)
 {
-	float n = b4_cuDot3F4(p.n,v);
-	float t = p.mu*b4_cuDot3F4(p.t,v), s = p.mu*b4_cuDot3F4(p.s,v);
-	return b4_cuMakeFloat4(n+t,n-t,n+s,n-s);
+	v += __shfl_down_sync(0xffffffffu, v, 16);
+	v += __shfl_down_sync(0xffffffffu, v, 8);
+	v += __shfl_down_sync(0xffffffffu, v, 4);
+	v += __shfl_down_sync(0xffffffffu, v, 2);
+	v += __shfl_down_sync(0xffffffffu, v, 1);
+	return v;
 }
+
+template <int kBlockThreads>
+__device__ __forceinline__ float blockReduceSum(float v)
+{
+	constexpr int kWarps = kBlockThreads / 32;
+	__shared__ float shared[kWarps];
+	const int lane = threadIdx.x & 31;
+	const int warp = threadIdx.x >> 5;
+	v = warpReduceSum(v);
+	if (lane == 0) shared[warp] = v;
+	__syncthreads();
+	if (warp == 0)
+	{
+		v = (lane < kWarps) ? shared[lane] : 0.f;
+		if (kWarps > 16) v += __shfl_down_sync(0xffffffffu, v, 16);
+		if (kWarps > 8) v += __shfl_down_sync(0xffffffffu, v, 8);
+		if (kWarps > 4) v += __shfl_down_sync(0xffffffffu, v, 4);
+		if (kWarps > 2) v += __shfl_down_sync(0xffffffffu, v, 2);
+		if (kWarps > 1) v += __shfl_down_sync(0xffffffffu, v, 1);
+	}
+	return v;
+}
+
+template <int kBlockThreads>
+__device__ __forceinline__ void blockReduceSum2(float& a, float& b)
+{
+	constexpr int kWarps = kBlockThreads / 32;
+	__shared__ float sa[kWarps], sb[kWarps];
+	const int lane = threadIdx.x & 31;
+	const int warp = threadIdx.x >> 5;
+	a = warpReduceSum(a);
+	b = warpReduceSum(b);
+	if (lane == 0) { sa[warp] = a; sb[warp] = b; }
+	__syncthreads();
+	if (warp == 0)
+	{
+		a = (lane < kWarps) ? sa[lane] : 0.f;
+		b = (lane < kWarps) ? sb[lane] : 0.f;
+		if (kWarps > 16) { a += __shfl_down_sync(0xffffffffu, a, 16); b += __shfl_down_sync(0xffffffffu, b, 16); }
+		if (kWarps > 8) { a += __shfl_down_sync(0xffffffffu, a, 8); b += __shfl_down_sync(0xffffffffu, b, 8); }
+		if (kWarps > 4) { a += __shfl_down_sync(0xffffffffu, a, 4); b += __shfl_down_sync(0xffffffffu, b, 4); }
+		if (kWarps > 2) { a += __shfl_down_sync(0xffffffffu, a, 2); b += __shfl_down_sync(0xffffffffu, b, 2); }
+		if (kWarps > 1) { a += __shfl_down_sync(0xffffffffu, a, 1); b += __shfl_down_sync(0xffffffffu, b, 1); }
+	}
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Articulation Jacobian & O(n) ABA / LDL^T inverse-mass helpers
@@ -122,41 +199,46 @@ __device__ __forceinline__ const int* artChainOf(const ArtTables& t, const ArtTy
 	return t.pool + type.chainDofs + begin;
 }
 
-// Point velocity of robot link at worldPoint from generalized velocity vector u (stride-1 or strided).
-__device__ F linkPointVelocity(const ArtTables& t, int inst, int link, F worldPoint, const float* u, int stride)
+// Spatial velocity {v_origin, w_link} of robot link at r.origin from generalized velocity u.
+// Any contact point velocity is then v_origin + cross(w_link, worldPoint - r.origin),
+// matching the maximal-coordinate formula once ra = worldPoint - r.origin.
+__device__ V linkSpatialVelocity(const ArtTables& t, int inst, int link, const float* u, int stride)
 {
 	const ArtInstance& r = t.instances[inst];
 	const ArtType& type = t.types[r.type];
 	int len = 0;
 	const int* chain = artChainOf(t, type, link, len);
-	const float3 pRel = make_float3(worldPoint.x - r.origin.x, worldPoint.y - r.origin.y, worldPoint.z - r.origin.z);
-	float3 vel = make_float3(0.f, 0.f, 0.f);
+	float3 wSum = make_float3(0.f, 0.f, 0.f);
+	float3 vSum = make_float3(0.f, 0.f, 0.f);
 	for (int c = 0; c < len; ++c)
 	{
 		const int dof = chain[c];
 		const float qd = u[dof * stride];
-		const float3 w = artAxisAngular(r, dof);
-		const float3 v = spatial::add(artAxisLinear(r, dof), spatial::cross3(w, pRel));
-		vel = spatial::add(vel, spatial::scale(qd, v));
+		wSum = spatial::add(wSum, spatial::scale(qd, artAxisAngular(r, dof)));
+		vSum = spatial::add(vSum, spatial::scale(qd, artAxisLinear(r, dof)));
 	}
-	return b4_cuMakeFloat4(vel.x, vel.y, vel.z, 0.f);
+	return {b4_cuMakeFloat4(vSum.x, vSum.y, vSum.z, 0.f), b4_cuMakeFloat4(wSum.x, wSum.y, wSum.z, 0.f)};
 }
 
-// Scatter 3D impulse `force` applied at worldPoint on robot link into generalized impulse y (J^T force).
-__device__ void scatterLinkImpulse(const ArtTables& t, int inst, int link, F worldPoint, F force, float* y)
+// Scatter combined 6D wrench (forceSum, momentAboutOrigin) on robot link into generalized impulse y.
+// Uses dot(v_dof + cross(w_dof, r), f) = dot(v_dof, f) + dot(w_dof, cross(r, f)).
+template <bool kAtomic>
+__device__ void scatterLinkWrench(const ArtTables& t, int inst, int link, F forceSum, F momentSum, float* y)
 {
 	const ArtInstance& r = t.instances[inst];
 	const ArtType& type = t.types[r.type];
 	int len = 0;
 	const int* chain = artChainOf(t, type, link, len);
-	const float3 pRel = make_float3(worldPoint.x - r.origin.x, worldPoint.y - r.origin.y, worldPoint.z - r.origin.z);
-	const float3 f3 = make_float3(force.x, force.y, force.z);
+	const float3 f3 = make_float3(forceSum.x, forceSum.y, forceSum.z);
+	const float3 m3 = make_float3(momentSum.x, momentSum.y, momentSum.z);
 	for (int c = 0; c < len; ++c)
 	{
 		const int dof = chain[c];
-		const float3 w = artAxisAngular(r, dof);
-		const float3 v = spatial::add(artAxisLinear(r, dof), spatial::cross3(w, pRel));
-		atomicAdd(&y[dof], spatial::dot3(v, f3));
+		const float tau = spatial::dot3(artAxisLinear(r, dof), f3) + spatial::dot3(artAxisAngular(r, dof), m3);
+		if (kAtomic)
+			atomicAdd(&y[dof], tau);
+		else
+			y[dof] += tau;
 	}
 }
 
@@ -247,6 +329,7 @@ __device__ float robotLinkNormalInvMass(const ArtTables& t, int inst, int link, 
 __device__ void solveRobotInverseMass(const ArtTables& t, int inst, const float* in, float* out,
 									  spatial::Vec* Z, int maxBodies)
 {
+	(void)maxBodies;
 	const ArtInstance& r = t.instances[inst];
 	const ArtType& type = t.types[r.type];
 	if (r.robot >= 0)
@@ -348,6 +431,143 @@ __device__ void kbimp(const Settings& opt, float dt, float pos, float& k, float&
 	imp = si[2] <= 1.e-15f ? .5f*(low+high) : low + y*(high-low);
 }
 
+// Prepare one contact manifold m (compacting its 0..4 valid points into SoA planes).
+template <bool kHasRobots>
+__device__ void prepareManifold(const Work& w, int m, const b4_cuContact4Data* contacts, float dt,
+								const V* before, const float* qdBefore, const Settings& opt)
+{
+	const auto& c = contacts[m];
+	int rawCount = int(c.m_worldNormalOnB.w);
+	if (rawCount > 4) rawCount = 4;
+	const int a = abs(c.m_bodyAPtrAndSignBit), b = abs(c.m_bodyBPtrAndSignBit);
+	const bool bad = rawCount <= 0 || a == b || unsigned(a) >= unsigned(w.nb) || unsigned(b) >= unsigned(w.nb) ||
+					 b4_cuDot3F4(c.m_worldNormalOnB, c.m_worldNormalOnB) < 1.e-16f;
+	if (bad)
+	{
+		w.header[m] = make_int4(0, 0, 0, 0);
+		w.activeMask[m] = 0u;
+		w.lineWeight[m] = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+		return;
+	}
+
+	int instA = -1, linkA = -1, instB = -1, linkB = -1;
+	if (kHasRobots && w.nr > 0 && w.art.bodyLinks)
+	{
+		if (a < w.art.numBodies) { instA = w.art.bodyLinks[a].x; linkA = w.art.bodyLinks[a].y; }
+		if (b < w.art.numBodies) { instB = w.art.bodyLinks[b].x; linkB = w.art.bodyLinks[b].y; }
+		if (instA >= 0 && instA == instB && linkA == linkB)
+		{
+			w.header[m] = make_int4(0, 0, 0, 0);
+			w.activeMask[m] = 0u;
+			w.lineWeight[m] = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+			return;
+		}
+	}
+
+	const auto& A = w.bodies[a];
+	const auto& B = w.bodies[b];
+	const F n = b4_cuFastNormalize4(c.m_worldNormalOnB);
+	const F axis = fabsf(n.x) < .7f ? b4_cuMakeFloat4(1, 0, 0) : b4_cuMakeFloat4(0, 1, 0);
+	const F t = b4_cuFastNormalize4(b4_cuCross3(n, axis));
+	const F s = b4_cuCross3(n, t);
+
+	float pairMu = fminf(10.f, fmaxf(0.f, A.m_frictionCoeff * B.m_frictionCoeff));
+	if (kHasRobots && instA >= 0 && instA == instB && w.art.selfFriction >= 0.f)
+		pairMu = fminf(10.f, pairMu * w.art.selfFriction);
+
+	const V vFreeA = (kHasRobots && instA >= 0)
+		? linkSpatialVelocity(w.art, instA, linkA, w.art.instances[instA].qd, w.art.instances[instA].stride)
+		: V{A.m_linVel, A.m_angVel};
+	const V vFreeB = (kHasRobots && instB >= 0)
+		? linkSpatialVelocity(w.art, instB, linkB, w.art.instances[instB].qd, w.art.instances[instB].stride)
+		: V{B.m_linVel, B.m_angVel};
+	const V vInitA = (kHasRobots && instA >= 0)
+		? linkSpatialVelocity(w.art, instA, linkA, qdBefore + w.dofOffsets[instA], 1)
+		: before[a];
+	const V vInitB = (kHasRobots && instB >= 0)
+		? linkSpatialVelocity(w.art, instB, linkB, qdBefore + w.dofOffsets[instB], 1)
+		: before[b];
+
+	const F refA = (kHasRobots && instA >= 0)
+		? b4_cuMakeFloat4(w.art.instances[instA].origin.x, w.art.instances[instA].origin.y, w.art.instances[instA].origin.z, 0.f)
+		: A.m_pos;
+	const F refB = (kHasRobots && instB >= 0)
+		? b4_cuMakeFloat4(w.art.instances[instB].origin.x, w.art.instances[instB].origin.y, w.art.instances[instB].origin.z, 0.f)
+		: B.m_pos;
+
+	int valid = 0;
+	F lw = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+	const size_t stride = (size_t)w.stride;
+	for (int raw = 0; raw < rawCount; ++raw)
+	{
+		float pos = c.m_worldPosB[raw].w;
+		const F point = c.m_worldPosB[raw].xyz() + n * (.5f * pos);
+		const F ra = point - refA;
+		const F rb = point - refB;
+
+		const float invA = (kHasRobots && instA >= 0) ? robotLinkNormalInvMass(w.art, instA, linkA, point, n) : A.m_invMass;
+		const float invB = (kHasRobots && instB >= 0) ? robotLinkNormalInvMass(w.art, instB, linkB, point, n) : B.m_invMass;
+		const float inv = invA + invB;
+		if (inv <= 0.f) continue;
+
+		// The lever arms use the physical midpoint. Only the normal gap is shifted.
+		pos -= opt.restOffset;
+		float mu = pairMu;
+		const F freeVel = (vFreeA.linear + b4_cuCross3(vFreeA.angular, ra)) -
+						  (vFreeB.linear + b4_cuCross3(vFreeB.angular, rb));
+		const F initVel = (vInitA.linear + b4_cuCross3(vInitA.angular, ra)) -
+						  (vInitB.linear + b4_cuCross3(vInitB.angular, rb));
+
+		float k, damping, imp;
+		kbimp(opt, dt, pos, k, damping, imp);
+		F bias;
+		// A speculative gap permits closing by pos over the step. It must not
+		// produce a friction force for pure tangential motion before impact.
+		if (pos > 0.f)
+		{
+			mu = 0.f;
+			const float g0 = b4_cuDot3F4(n, freeVel) + pos / dt;
+			bias = b4_cuMakeFloat4(g0, g0, g0, g0);
+		}
+		else
+		{
+			const F v = project(n, t, s, mu, initVel);
+			bias = project(n, t, s, mu, freeVel - initVel) + v * (dt * damping);
+			for (int j = 0; j < 4; ++j) bias.s[j] += dt * k * imp * pos;
+		}
+		// Four pyramid edges, impratio = 1. A frictionless point has one
+		// normal row, represented by four equal copies at quarter weight.
+		const float mu2 = mu * mu;
+		const float iw = inv * (mu2 > 0.f ? 2.f * mu2 * (1.f + mu2) : 4.f);
+		const float weight = imp / fmaxf(1.e-15f, iw * (1.f - imp));
+		if (weight <= 0.f) continue;
+
+		const size_t slot = (size_t)valid * stride + (size_t)m;
+		w.ra[slot] = b4_cuMakeFloat4(ra.x, ra.y, ra.z, mu);
+		w.rb[slot] = b4_cuMakeFloat4(rb.x, rb.y, rb.z, weight);
+		w.bias[slot] = bias;
+		lw.s[valid] = weight;
+		++valid;
+	}
+
+	int flags = 0;
+	if (kHasRobots && instA >= 0) flags |= kRobotA;
+	else if (A.m_invMass > 0.f) flags |= kDynA;
+	if (kHasRobots && instB >= 0) flags |= kRobotB;
+	else if (B.m_invMass > 0.f) flags |= kDynB;
+
+	w.header[m] = valid > 0 ? make_int4(a, b, valid, flags) : make_int4(0, 0, 0, 0);
+	w.activeMask[m] = 0u;
+	w.lineWeight[m] = lw;
+	if (valid > 0)
+	{
+		w.n[m] = n;
+		w.t[m] = t;
+		if (kHasRobots && w.robotHeader)
+			w.robotHeader[m] = make_int4(instA, linkA, instB, linkB);
+	}
+}
+
 __global__ void saveVelocity(int count, const b4_RigidBodyCL* bodies, V* before)
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -365,149 +585,226 @@ __global__ void saveRobotVelocity(ArtTables art, const int* dofOffsets, float* q
 		dst[d] = r.qd[d * r.stride];
 }
 
-__global__ void prepare(Work w, const b4_cuContact4Data* contacts, const int* count, float dt,
-						const V* before, const float* qdBefore, Settings opt)
+enum Phase { Gradient, Hessian };
+
+// ---------------------------------------------------------------------------
+// CUDA kernels (block-reduced scalar atomics, per-manifold SoA rows)
+// ---------------------------------------------------------------------------
+#ifndef B4_CPU
+
+constexpr int kBlock = 128;
+constexpr int kRobotBlock = 64;
+
+template <bool kHasRobots>
+__global__ void prepareKernel(Work w, const b4_cuContact4Data* contacts, float dt,
+							  const V* before, const float* qdBefore, Settings opt)
 {
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	if (i >= w.np) return;
-	auto& p = w.points[i];
-	p.weight = 0.f;
-	if (count && i/4 >= *count) return;
-	const auto& c = contacts[i/4];
-	if (i%4 >= int(c.m_worldNormalOnB.w)) return;
-	int a = abs(c.m_bodyAPtrAndSignBit), b = abs(c.m_bodyBPtrAndSignBit);
-	if (a == b || unsigned(a) >= unsigned(w.nb) || unsigned(b) >= unsigned(w.nb)) return;
-	if (b4_cuDot3F4(c.m_worldNormalOnB,c.m_worldNormalOnB) < 1.e-16f) return;
+	const int m = blockIdx.x * blockDim.x + threadIdx.x;
+	if (m >= activeManifolds(w)) return;
+	prepareManifold<kHasRobots>(w, m, contacts, dt, before, qdBefore, opt);
+}
 
-	int instA = -1, linkA = -1, instB = -1, linkB = -1;
-	if (w.nr > 0 && w.art.bodyLinks)
+template <int phase, bool kHasRobots>
+__global__ void rowsKernel(Work w, int slot)
+{
+	const auto& state = *w.state;
+	if (state.done || (phase == Hessian && state.solved[slot])) return;
+	const int m = blockIdx.x * blockDim.x + threadIdx.x;
+	if (m >= activeManifolds(w)) return;
+
+	unsigned int mask = 0u;
+	if (phase == Hessian)
 	{
-		if (a < w.art.numBodies) { instA = w.art.bodyLinks[a].x; linkA = w.art.bodyLinks[a].y; }
-		if (b < w.art.numBodies) { instB = w.art.bodyLinks[b].x; linkB = w.art.bodyLinks[b].y; }
+		mask = w.activeMask[m];
+		if (!mask) return;
 	}
-	if (instA >= 0 && instA == instB && linkA == linkB) return;
+	const int4 hdr = w.header[m];
+	const int count = hdr.z;
+	if (count <= 0) return;
 
-	const auto& A = w.bodies[a];
-	const auto& B = w.bodies[b];
-	p.a = a; p.b = b;
-	p.instA = instA; p.linkA = linkA;
-	p.instB = instB; p.linkB = linkB;
-	p.n = b4_cuFastNormalize4(c.m_worldNormalOnB);
-	F axis = fabsf(p.n.x) < .7f ? b4_cuMakeFloat4(1,0,0) : b4_cuMakeFloat4(0,1,0);
-	p.t = b4_cuFastNormalize4(b4_cuCross3(p.n,axis));
-	p.s = b4_cuCross3(p.n,p.t);
-	float pos = c.m_worldPosB[i%4].w;
-	F point = c.m_worldPosB[i%4].xyz() + p.n*(.5f*pos);
-	p.worldPoint = point;
-	p.ra = point-A.m_pos; p.rb = point-B.m_pos;
-
-	float invA = instA >= 0 ? robotLinkNormalInvMass(w.art, instA, linkA, point, p.n) : A.m_invMass;
-	float invB = instB >= 0 ? robotLinkNormalInvMass(w.art, instB, linkB, point, p.n) : B.m_invMass;
-	float inv = invA + invB;
-	if (inv <= 0.f) return;
-
-	// The lever arms use the physical midpoint. Only the normal gap is shifted.
-	pos -= opt.restOffset;
-	p.mu = fminf(10.f,fmaxf(0.f,A.m_frictionCoeff*B.m_frictionCoeff));
-	if (instA >= 0 && instA == instB && w.art.selfFriction >= 0.f)
-		p.mu = fminf(10.f, p.mu * w.art.selfFriction);
-
-	F vFreeA = instA >= 0
-		? linkPointVelocity(w.art, instA, linkA, point, w.art.instances[instA].qd, w.art.instances[instA].stride)
-		: (A.m_linVel + b4_cuCross3(A.m_angVel, p.ra));
-	F vFreeB = instB >= 0
-		? linkPointVelocity(w.art, instB, linkB, point, w.art.instances[instB].qd, w.art.instances[instB].stride)
-		: (B.m_linVel + b4_cuCross3(B.m_angVel, p.rb));
-	F vInitA = instA >= 0
-		? linkPointVelocity(w.art, instA, linkA, point, qdBefore + w.dofOffsets[instA], 1)
-		: (before[a].linear + b4_cuCross3(before[a].angular, p.ra));
-	F vInitB = instB >= 0
-		? linkPointVelocity(w.art, instB, linkB, point, qdBefore + w.dofOffsets[instB], 1)
-		: (before[b].linear + b4_cuCross3(before[b].angular, p.rb));
-	F free = vFreeA - vFreeB;
-	F initial = vInitA - vInitB;
-
-	float k, damping, imp;
-	kbimp(opt,dt,pos,k,damping,imp);
-	// A speculative gap permits closing by pos over the step. It must not
-	// produce a friction force for pure tangential motion before impact.
-	if (pos > 0.f)
+	const int a = hdr.x, b = hdr.y, flags = hdr.w;
+	int4 rhdr = make_int4(-1, -1, -1, -1);
+	V va, vb;
+	if (kHasRobots && (flags & (kRobotA | kRobotB)))
 	{
-		p.mu = 0.f;
-		float gap = b4_cuDot3F4(p.n,free) + pos/dt;
-		p.bias = b4_cuMakeFloat4(gap,gap,gap,gap);
+		rhdr = w.robotHeader[m];
+		va = (flags & kRobotA) ? linkSpatialVelocity(w.art, rhdr.x, rhdr.y, w.rvel + w.dofOffsets[rhdr.x], 1) : w.velocity[a];
+		vb = (flags & kRobotB) ? linkSpatialVelocity(w.art, rhdr.z, rhdr.w, w.rvel + w.dofOffsets[rhdr.z], 1) : w.velocity[b];
 	}
 	else
 	{
-		F v = project(p,initial);
-		p.bias = project(p,free-initial) + v*(dt*damping);
-		for (int j=0; j<4; ++j) p.bias.s[j] += dt*k*imp*pos;
+		va = w.velocity[a];
+		vb = w.velocity[b];
 	}
-	// Four pyramid edges, impratio = 1. A frictionless point has one
-	// normal row, represented by four equal copies at quarter weight.
-	float mu2 = p.mu*p.mu;
-	float iw = inv*(mu2 > 0.f ? 2.f*mu2*(1.f+mu2) : 4.f);
-	p.weight = imp/fmaxf(1.e-15f,iw*(1.f-imp));
-}
 
-__device__ __forceinline__ F pointRelativeVelocity(const Work& w, const Point& p)
-{
-	F vA = p.instA >= 0
-		? linkPointVelocity(w.art, p.instA, p.linkA, p.worldPoint, w.rvel + w.dofOffsets[p.instA], 1)
-		: (w.velocity[p.a].linear + b4_cuCross3(w.velocity[p.a].angular, p.ra));
-	F vB = p.instB >= 0
-		? linkPointVelocity(w.art, p.instB, p.linkB, p.worldPoint, w.rvel + w.dofOffsets[p.instB], 1)
-		: (w.velocity[p.b].linear + b4_cuCross3(w.velocity[p.b].angular, p.rb));
-	return vA - vB;
-}
+	const F n = w.n[m];
+	const F t = w.t[m];
+	const F s = b4_cuCross3(n, t);
+	const size_t stride = (size_t)w.stride;
 
-enum Phase { Gradient, Hessian, Line };
-template<int phase> __global__ void rows(Work w)
-{
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	const auto& state = *w.state;
-	if (i >= w.np || state.done || (phase == Hessian && state.solved) || (phase == Line && state.accepted)) return;
-	auto& p = w.points[i];
-	if (!p.weight) return;
-	if (phase == Line)
+	F forceSum = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+	F torqueA = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+	F torqueB = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+	unsigned int newMask = 0u;
+
+	for (int k = 0; k < count; ++k)
 	{
-		float g = 0.f, h = 0.f;
-		for (int j=0; j<4; ++j)
+		const unsigned int pmask = phase == Hessian ? ((mask >> (4 * k)) & 0xFu) : 0xFu;
+		if (phase == Hessian && !pmask) continue;
+
+		const size_t slot = (size_t)k * stride + (size_t)m;
+		const F ra = w.ra[slot];
+		const F rb = w.rb[slot];
+		const float mu = ra.w;
+		const float weight = rb.w;
+
+		const F vrel = (va.linear - vb.linear) + b4_cuCross3(va.angular, ra) - b4_cuCross3(vb.angular, rb);
+		F f = project(n, t, s, mu, vrel);
+
+		if (phase == Gradient)
 		{
-			float slope = p.slope.s[j], gap = p.gap.s[j]+state.alpha*slope;
-			if (gap < 0.f) { g += gap*slope; h += slope*slope; }
+			const F gap = f + w.bias[slot];
+			w.gap[slot] = gap;
+			unsigned int km = 0u;
+			#pragma unroll
+			for (int j = 0; j < 4; ++j)
+			{
+				if (gap.s[j] < 0.f)
+				{
+					km |= (1u << j);
+					f.s[j] = weight * gap.s[j];
+				}
+				else
+				{
+					f.s[j] = 0.f;
+				}
+			}
+			newMask |= (km << (4 * k));
+			if (!km) continue;
 		}
-		atomicAdd(&w.state->deriv, p.weight*g);
-		atomicAdd(&w.state->hess, p.weight*h);
-		return;
+		else
+		{
+			#pragma unroll
+			for (int j = 0; j < 4; ++j)
+				f.s[j] = (pmask & (1u << j)) ? (weight * f.s[j]) : 0.f;
+		}
+
+		const F force = n * (f.x + f.y + f.z + f.w) + t * (mu * (f.x - f.y)) + s * (mu * (f.z - f.w));
+		forceSum += force;
+		torqueA += b4_cuCross3(ra, force);
+		torqueB += b4_cuCross3(rb, force);
 	}
-	F f = project(p, pointRelativeVelocity(w, p));
-	if (phase == Gradient) p.gap = f+p.bias;
-	for (int j=0; j<4; ++j)
-		f.s[j] = p.gap.s[j] < 0.f ? p.weight*(phase == Gradient ? p.gap.s[j] : f.s[j]) : 0.f;
-	F force = p.n*(f.x+f.y+f.z+f.w) + p.t*(p.mu*(f.x-f.y)) + p.s*(p.mu*(f.z-f.w));
+
+	if (phase == Gradient)
+	{
+		w.activeMask[m] = newMask;
+		if (!newMask) return;
+	}
+
 	V* y = phase == Gradient ? w.gradient : w.product;
 	float* ry = phase == Gradient ? w.rgrad : w.rprod;
-	if (p.instA >= 0)
+	if (kHasRobots && (flags & kRobotA))
 	{
-		scatterLinkImpulse(w.art, p.instA, p.linkA, p.worldPoint, force, ry + w.dofOffsets[p.instA]);
+		scatterLinkWrench<true>(w.art, rhdr.x, rhdr.y, forceSum, torqueA, ry + w.dofOffsets[rhdr.x]);
 	}
-	else if (w.bodies[p.a].m_invMass > 0.f)
+	else if (flags & kDynA)
 	{
-		add(y[p.a].linear,force); add(y[p.a].angular,b4_cuCross3(p.ra,force));
+		add(y[a].linear, forceSum);
+		add(y[a].angular, torqueA);
 	}
-	if (p.instB >= 0)
+	if (kHasRobots && (flags & kRobotB))
 	{
-		scatterLinkImpulse(w.art, p.instB, p.linkB, p.worldPoint, -force, ry + w.dofOffsets[p.instB]);
+		scatterLinkWrench<true>(w.art, rhdr.z, rhdr.w, -forceSum, -torqueB, ry + w.dofOffsets[rhdr.z]);
 	}
-	else if (w.bodies[p.b].m_invMass > 0.f)
+	else if (flags & kDynB)
 	{
-		add(y[p.b].linear,-force); add(y[p.b].angular,b4_cuCross3(p.rb,-force));
+		add(y[b].linear, -forceSum);
+		add(y[b].angular, -torqueB);
+	}
+}
+
+__global__ void rowsLineKernel(Work w)
+{
+	const auto& state = *w.state;
+	if (state.done || state.accepted) return;
+	const int limit = activeManifolds(w);
+	if (int(blockIdx.x * kBlock) >= limit) return;
+
+	const int m = blockIdx.x * kBlock + threadIdx.x;
+	float gSum = 0.f, hSum = 0.f;
+	if (m < limit)
+	{
+		const F wt = w.lineWeight[m];
+		const float alpha = state.alpha;
+		const size_t stride = (size_t)w.stride;
+		#pragma unroll
+		for (int k = 0; k < 4; ++k)
+		{
+			const float wk = wt.s[k];
+			if (wk == 0.f) break;
+			const size_t slot = (size_t)k * stride + (size_t)m;
+			const F gap = w.gap[slot];
+			const F slope = w.slope[slot];
+			float g = 0.f, h = 0.f;
+			#pragma unroll
+			for (int j = 0; j < 4; ++j)
+			{
+				const float sl = slope.s[j];
+				const float gp = gap.s[j] + alpha * sl;
+				if (gp < 0.f) { g += gp * sl; h += sl * sl; }
+			}
+			gSum += wk * g;
+			hSum += wk * h;
+		}
+	}
+	blockReduceSum2<kBlock>(gSum, hSum);
+	if (threadIdx.x == 0)
+	{
+		if (gSum != 0.f) atomicAdd(&w.state->deriv, gSum);
+		if (hSum != 0.f) atomicAdd(&w.state->hess, hSum);
+	}
+}
+
+template <bool kHasRobots>
+__global__ void lineSlopeKernel(Work w)
+{
+	if (w.state->done) return;
+	const int m = blockIdx.x * blockDim.x + threadIdx.x;
+	if (m >= activeManifolds(w)) return;
+	const int4 hdr = w.header[m];
+	const int count = hdr.z;
+	if (count <= 0) return;
+
+	const int a = hdr.x, b = hdr.y, flags = hdr.w;
+	V va, vb;
+	if (kHasRobots && (flags & (kRobotA | kRobotB)))
+	{
+		const int4 rhdr = w.robotHeader[m];
+		va = (flags & kRobotA) ? linkSpatialVelocity(w.art, rhdr.x, rhdr.y, w.rvel + w.dofOffsets[rhdr.x], 1) : w.velocity[a];
+		vb = (flags & kRobotB) ? linkSpatialVelocity(w.art, rhdr.z, rhdr.w, w.rvel + w.dofOffsets[rhdr.z], 1) : w.velocity[b];
+	}
+	else
+	{
+		va = w.velocity[a];
+		vb = w.velocity[b];
+	}
+
+	const F n = w.n[m];
+	const F t = w.t[m];
+	const F s = b4_cuCross3(n, t);
+	const size_t stride = (size_t)w.stride;
+	for (int k = 0; k < count; ++k)
+	{
+		const size_t slot = (size_t)k * stride + (size_t)m;
+		const F ra = w.ra[slot];
+		const F rb = w.rb[slot];
+		const F vrel = (va.linear - vb.linear) + b4_cuCross3(va.angular, ra) - b4_cuCross3(vb.angular, rb);
+		w.slope[slot] = project(n, t, s, ra.w, vrel);
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Rigid body CG / Newton kernels
+// Rigid body CG / Newton kernels (CUDA)
 // ---------------------------------------------------------------------------
 
 __global__ void initGradient(Work w)
@@ -520,83 +817,107 @@ __global__ void initGradient(Work w)
 }
 __global__ void initCG(Work w)
 {
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	if (i >= w.nb || w.state->done) return;
-	if (isProxy(w, i))
+	if (w.state->done) return;
+	int i = blockIdx.x*kBlock + threadIdx.x;
+	float val = 0.f;
+	if (i < w.nb)
 	{
-		w.step[i] = w.residual[i] = w.direction[i] = w.product[i] = w.velocity[i] = {};
-		return;
+		if (isProxy(w, i))
+		{
+			w.step[i] = w.residual[i] = w.direction[i] = w.product[i] = w.velocity[i] = {};
+		}
+		else
+		{
+			V g = w.gradient[i], r = {-g.linear,-g.angular};
+			w.step[i] = {};
+			w.residual[i] = w.direction[i] = w.product[i] = r;
+			V v = applyInverse(w,i,r);
+			w.velocity[i] = v;
+			val = dot(r, v);
+		}
 	}
-	V g = w.gradient[i], r = {-g.linear,-g.angular};
-	w.step[i] = {};
-	w.residual[i] = w.direction[i] = w.product[i] = r;
-	w.velocity[i] = applyInverse(w,i,r);
-	atomicAdd(&w.state->norm, dot(r,w.velocity[i]));
+	val = blockReduceSum<kBlock>(val);
+	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->norm[0], val);
 }
 __global__ void checkGradient(State* s, int iteration, float tolerance)
 {
 	if (s->done) return;
-	if (!iteration) s->initial = s->norm;
-	s->done = s->norm <= fmaxf(1.e-25f,s->initial*tolerance*tolerance);
-	s->threshold = fmaxf(1.e-25f,s->norm*1.e-10f);
-	s->solved = s->accepted = false;
-	s->curvature = s->linear = s->quadratic = s->deriv = s->hess = s->lo = 0.f;
+	const float n0 = s->norm[0];
+	if (!iteration) s->initial = n0;
+	s->done = n0 <= fmaxf(1.e-25f, s->initial * tolerance * tolerance);
+	s->threshold = fmaxf(1.e-25f, n0 * 1.e-10f);
+	s->solved[0] = s->solved[1] = false;
+	s->accepted = false;
+	s->norm[1] = 0.f;
+	s->curvature[0] = s->curvature[1] = 0.f;
+	s->linear = s->quadratic = s->deriv = s->hess = s->lo = 0.f;
 	s->alpha = s->hi = 1.f;
 }
-__global__ void curvature(Work w)
+__global__ void curvature(Work w, int cur)
 {
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	if (i < w.nb && !w.state->done && !w.state->solved && !isProxy(w, i))
-		atomicAdd(&w.state->curvature,dot(w.velocity[i],w.product[i]));
+	if (w.state->done || w.state->solved[cur]) return;
+	if (blockIdx.x == 0 && threadIdx.x == 0) w.state->norm[cur ^ 1] = 0.f;
+	int i = blockIdx.x*kBlock + threadIdx.x;
+	float val = 0.f;
+	if (i < w.nb && !isProxy(w, i))
+		val = dot(w.velocity[i], w.product[i]);
+	val = blockReduceSum<kBlock>(val);
+	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->curvature[cur], val);
 }
-__global__ void advanceCG(State* s)
+__global__ void updateCG(Work w, int cur)
 {
-	if (s->done || s->solved) return;
-	s->previous = s->norm;
-	s->norm = 0.f;
-	if (!(s->curvature > 0.f)) s->solved = true;
-}
-__global__ void updateCG(Work w)
-{
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	auto& s = *w.state;
-	if (i >= w.nb || s.done || s.solved || isProxy(w, i)) return;
-	float a = s.previous/s.curvature;
-	w.step[i] = plus(w.step[i],w.direction[i],a);
-	V r = plus(w.residual[i],w.product[i],-a);
-	w.residual[i] = r;
-	atomicAdd(&s.norm,dot(r,applyInverse(w,i,r)));
+	const float curv = s.curvature[cur];
+	if (s.done || s.solved[cur] || !(curv > 0.f)) return;
+	const int nxt = cur ^ 1;
+	if (blockIdx.x == 0 && threadIdx.x == 0) s.curvature[nxt] = 0.f;
+	int i = blockIdx.x*kBlock + threadIdx.x;
+	float val = 0.f;
+	if (i < w.nb && !isProxy(w, i))
+	{
+		const float a = s.norm[cur] / curv;
+		w.step[i] = plus(w.step[i],w.direction[i],a);
+		V r = plus(w.residual[i],w.product[i],-a);
+		w.residual[i] = r;
+		val = dot(r, applyInverse(w,i,r));
+	}
+	val = blockReduceSum<kBlock>(val);
+	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&s.norm[nxt], val);
 }
-__global__ void checkCG(State* s)
+__global__ void nextCG(Work w, int cur)
 {
-	if (s->done || s->solved) return;
-	s->curvature = 0.f;
-	s->solved = s->norm <= s->threshold;
-}
-__global__ void nextCG(Work w)
-{
+	auto& s = *w.state;
+	if (s.done) return;
+	const int nxt = cur ^ 1;
+	const float curv = s.curvature[cur];
+	const float newNorm = s.norm[nxt];
+	const bool nowSolved = s.solved[cur] || !(curv > 0.f) || newNorm <= s.threshold;
+	if (blockIdx.x == 0 && threadIdx.x == 0) s.solved[nxt] = nowSolved;
+	if (nowSolved) return;
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	const auto& s = *w.state;
-	if (i >= w.nb || s.done || s.solved || isProxy(w, i)) return;
-	V d = plus(w.residual[i],w.direction[i],s.norm/s.previous);
+	if (i >= w.nb || isProxy(w, i)) return;
+	V d = plus(w.residual[i], w.direction[i], newNorm / s.norm[cur]);
 	w.direction[i] = w.product[i] = d;
 	w.velocity[i] = applyInverse(w,i,d);
 }
 __global__ void lineMass(Work w)
 {
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	if (i >= w.nb || w.state->done || isProxy(w, i)) return;
-	V v = applyInverse(w,i,w.step[i]);
-	w.velocity[i] = v;
-	atomicAdd(&w.state->linear,dot(w.x[i],v));
-	atomicAdd(&w.state->quadratic,dot(w.step[i],v));
-}
-__global__ void lineSlope(Work w)
-{
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
-	if (i >= w.np || w.state->done) return;
-	auto& p = w.points[i];
-	if (p.weight) p.slope = project(p, pointRelativeVelocity(w, p));
+	if (w.state->done) return;
+	int i = blockIdx.x*kBlock + threadIdx.x;
+	float lin = 0.f, quad = 0.f;
+	if (i < w.nb && !isProxy(w, i))
+	{
+		V v = applyInverse(w,i,w.step[i]);
+		w.velocity[i] = v;
+		lin = dot(w.x[i], v);
+		quad = dot(w.step[i], v);
+	}
+	blockReduceSum2<kBlock>(lin, quad);
+	if (threadIdx.x == 0)
+	{
+		if (lin != 0.f) atomicAdd(&w.state->linear, lin);
+		if (quad != 0.f) atomicAdd(&w.state->quadratic, quad);
+	}
 }
 // Safeguarded Newton search on the piecewise quadratic restricted to [0,1].
 // A negative derivative is always safe by convexity, even at the iteration cap.
@@ -631,7 +952,7 @@ __global__ void apply(Work w)
 }
 
 // ---------------------------------------------------------------------------
-// Articulated robot CG / Newton kernels (1 thread per robot for M^-1, 1 per DOF for vector ops)
+// Articulated robot CG / Newton kernels (CUDA)
 // ---------------------------------------------------------------------------
 
 __global__ void initRobotGradient(Work w)
@@ -647,58 +968,71 @@ __global__ void initRobotGradient(Work w)
 
 __global__ void initRobotCG(Work w)
 {
-	int inst = blockIdx.x * blockDim.x + threadIdx.x;
-	if (inst >= w.nr || w.state->done) return;
-	const int off = w.dofOffsets[inst];
-	const int n = w.dofOffsets[inst + 1] - off;
-	for (int d = 0; d < n; ++d)
-	{
-		float r = -w.rgrad[off + d];
-		w.rstep[off + d] = 0.f;
-		w.rres[off + d] = w.rdir[off + d] = w.rprod[off + d] = r;
-	}
-	solveRobotInverseMass(w.art, inst, w.rres + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+	if (w.state->done) return;
+	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
 	float localNorm = 0.f;
-	for (int d = 0; d < n; ++d)
-		localNorm += w.rres[off + d] * w.rvel[off + d];
-	atomicAdd(&w.state->norm, localNorm);
+	if (inst < w.nr)
+	{
+		const int off = w.dofOffsets[inst];
+		const int n = w.dofOffsets[inst + 1] - off;
+		for (int d = 0; d < n; ++d)
+		{
+			float r = -w.rgrad[off + d];
+			w.rstep[off + d] = 0.f;
+			w.rres[off + d] = w.rdir[off + d] = w.rprod[off + d] = r;
+		}
+		solveRobotInverseMass(w.art, inst, w.rres + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+		for (int d = 0; d < n; ++d)
+			localNorm += w.rres[off + d] * w.rvel[off + d];
+	}
+	localNorm = blockReduceSum<kRobotBlock>(localNorm);
+	if (threadIdx.x == 0 && localNorm != 0.f) atomicAdd(&w.state->norm[0], localNorm);
 }
 
-__global__ void robotCurvature(Work w)
+__global__ void robotCurvature(Work w, int cur)
 {
-	int d = blockIdx.x * blockDim.x + threadIdx.x;
-	if (d < w.nd && !w.state->done && !w.state->solved)
-		atomicAdd(&w.state->curvature, w.rvel[d] * w.rprod[d]);
+	if (w.state->done || w.state->solved[cur]) return;
+	int d = blockIdx.x * kBlock + threadIdx.x;
+	float val = (d < w.nd) ? (w.rvel[d] * w.rprod[d]) : 0.f;
+	val = blockReduceSum<kBlock>(val);
+	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->curvature[cur], val);
 }
 
-__global__ void updateRobotCG(Work w)
+__global__ void updateRobotCG(Work w, int cur)
 {
-	int inst = blockIdx.x * blockDim.x + threadIdx.x;
 	auto& s = *w.state;
-	if (inst >= w.nr || s.done || s.solved) return;
-	const int off = w.dofOffsets[inst];
-	const int n = w.dofOffsets[inst + 1] - off;
-	const float a = s.previous / s.curvature;
-	for (int d = 0; d < n; ++d)
-	{
-		w.rstep[off + d] += a * w.rdir[off + d];
-		w.rres[off + d] -= a * w.rprod[off + d];
-	}
-	// Compute M^-1 r once per CG iteration; nextRobotCG reuses rminvr by linearity:
-	// M^-1(r + beta * d) = M^-1 r + beta * (M^-1 d).
-	solveRobotInverseMass(w.art, inst, w.rres + off, w.rminvr + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+	const float curv = s.curvature[cur];
+	if (s.done || s.solved[cur] || !(curv > 0.f)) return;
+	const int nxt = cur ^ 1;
+	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
 	float localNorm = 0.f;
-	for (int d = 0; d < n; ++d)
-		localNorm += w.rres[off + d] * w.rminvr[off + d];
-	atomicAdd(&s.norm, localNorm);
+	if (inst < w.nr)
+	{
+		const int off = w.dofOffsets[inst];
+		const int n = w.dofOffsets[inst + 1] - off;
+		const float a = s.norm[cur] / curv;
+		for (int d = 0; d < n; ++d)
+		{
+			w.rstep[off + d] += a * w.rdir[off + d];
+			w.rres[off + d] -= a * w.rprod[off + d];
+		}
+		// Compute M^-1 r once per CG iteration; nextRobotCG reuses rminvr by linearity:
+		// M^-1(r + beta * d) = M^-1 r + beta * (M^-1 d).
+		solveRobotInverseMass(w.art, inst, w.rres + off, w.rminvr + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+		for (int d = 0; d < n; ++d)
+			localNorm += w.rres[off + d] * w.rminvr[off + d];
+	}
+	localNorm = blockReduceSum<kRobotBlock>(localNorm);
+	if (threadIdx.x == 0 && localNorm != 0.f) atomicAdd(&s.norm[nxt], localNorm);
 }
 
-__global__ void nextRobotCG(Work w)
+__global__ void nextRobotCG(Work w, int cur)
 {
-	int d = blockIdx.x * blockDim.x + threadIdx.x;
 	const auto& s = *w.state;
-	if (d >= w.nd || s.done || s.solved) return;
-	const float beta = s.norm / s.previous;
+	const int nxt = cur ^ 1;
+	int d = blockIdx.x * blockDim.x + threadIdx.x;
+	if (d >= w.nd || s.done || s.solved[nxt]) return;
+	const float beta = s.norm[nxt] / s.norm[cur];
 	const float dir = w.rres[d] + beta * w.rdir[d];
 	w.rdir[d] = w.rprod[d] = dir;
 	w.rvel[d] = w.rminvr[d] + beta * w.rvel[d];
@@ -706,20 +1040,27 @@ __global__ void nextRobotCG(Work w)
 
 __global__ void robotLineMass(Work w)
 {
-	int inst = blockIdx.x * blockDim.x + threadIdx.x;
-	if (inst >= w.nr || w.state->done) return;
-	const int off = w.dofOffsets[inst];
-	const int n = w.dofOffsets[inst + 1] - off;
-	solveRobotInverseMass(w.art, inst, w.rstep + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+	if (w.state->done) return;
+	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
 	float lin = 0.f, quad = 0.f;
-	for (int d = 0; d < n; ++d)
+	if (inst < w.nr)
 	{
-		const float v = w.rvel[off + d];
-		lin += w.rx[off + d] * v;
-		quad += w.rstep[off + d] * v;
+		const int off = w.dofOffsets[inst];
+		const int n = w.dofOffsets[inst + 1] - off;
+		solveRobotInverseMass(w.art, inst, w.rstep + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+		for (int d = 0; d < n; ++d)
+		{
+			const float v = w.rvel[off + d];
+			lin += w.rx[off + d] * v;
+			quad += w.rstep[off + d] * v;
+		}
 	}
-	atomicAdd(&w.state->linear, lin);
-	atomicAdd(&w.state->quadratic, quad);
+	blockReduceSum2<kRobotBlock>(lin, quad);
+	if (threadIdx.x == 0)
+	{
+		if (lin != 0.f) atomicAdd(&w.state->linear, lin);
+		if (quad != 0.f) atomicAdd(&w.state->quadratic, quad);
+	}
 }
 
 __global__ void robotTakeStep(Work w)
@@ -741,59 +1082,895 @@ __global__ void applyRobot(Work w)
 		r.qd[d * r.stride] += w.rvel[off + d];
 }
 
-void iterate(Work w, Settings opt, cudaStream_t st)
+void iterateCuda(Work w, Settings opt, cudaStream_t st)
 {
-	const int nb = 1+(w.nb-1)/128, np = 1+(w.np-1)/128;
+	const int nb = 1 + (w.nb - 1) / kBlock;
+	const int nm = 1 + (w.nm - 1) / kBlock;
 	const bool hasRobots = w.nr > 0 && w.nd > 0;
-	const int nrBlk = hasRobots ? 1 + (w.nr - 1) / 64 : 0;
-	const int ndBlk = hasRobots ? 1 + (w.nd - 1) / 128 : 0;
-	for (int j=0; j<opt.iterations; ++j)
+	const int nrBlk = hasRobots ? 1 + (w.nr - 1) / kRobotBlock : 0;
+	const int ndBlk = hasRobots ? 1 + (w.nd - 1) / kBlock : 0;
+	for (int j = 0; j < opt.iterations; ++j)
 	{
-		B4_CUDA_CHECK(cudaMemsetAsync(&w.state->norm,0,sizeof(float),st));
-		B4_LAUNCH(initGradient,nb,128,0,st)(w);
-		if (hasRobots) B4_LAUNCH(initRobotGradient,nrBlk,64,0,st)(w);
-		B4_LAUNCH(rows<Gradient>,np,128,0,st)(w);
-		B4_LAUNCH(initCG,nb,128,0,st)(w);
-		if (hasRobots) B4_LAUNCH(initRobotCG,nrBlk,64,0,st)(w);
-		B4_LAUNCH(checkGradient,1,1,0,st)(w.state,j,opt.tolerance);
-#ifdef B4_CPU
-		if (w.state->done) break;
-#endif
-		for (int k=0; k<opt.cgIterations; ++k)
 		{
-			B4_LAUNCH(rows<Hessian>,np,128,0,st)(w);
-			B4_LAUNCH(curvature,nb,128,0,st)(w);
-			if (hasRobots) B4_LAUNCH(robotCurvature,ndBlk,128,0,st)(w);
-			B4_LAUNCH(advanceCG,1,1,0,st)(w.state);
-			B4_LAUNCH(updateCG,nb,128,0,st)(w);
-			if (hasRobots) B4_LAUNCH(updateRobotCG,nrBlk,64,0,st)(w);
-			B4_LAUNCH(checkCG,1,1,0,st)(w.state);
-#ifdef B4_CPU
-			if (w.state->solved) break;
-#endif
-			if (k+1 < opt.cgIterations)
+			B4_PROFILE("primal_newton::gradient");
+			B4_CUDA_CHECK(cudaMemsetAsync(&w.state->norm[0], 0, sizeof(float), st));
+			B4_LAUNCH(initGradient, nb, kBlock, 0, st)(w);
+			if (hasRobots) B4_LAUNCH(initRobotGradient, nrBlk, kRobotBlock, 0, st)(w);
+			if (hasRobots)
+				B4_LAUNCH((rowsKernel<Gradient, true>), nm, kBlock, 0, st)(w, 0);
+			else
+				B4_LAUNCH((rowsKernel<Gradient, false>), nm, kBlock, 0, st)(w, 0);
+			B4_LAUNCH_COOP(initCG, nb, kBlock, 0, st)(w);
+			if (hasRobots) B4_LAUNCH_COOP(initRobotCG, nrBlk, kRobotBlock, 0, st)(w);
+			B4_LAUNCH(checkGradient, 1, 1, 0, st)(w.state, j, opt.tolerance);
+		}
+		{
+			B4_PROFILE("primal_newton::cg");
+			for (int k = 0; k < opt.cgIterations; ++k)
 			{
-				B4_LAUNCH(nextCG,nb,128,0,st)(w);
-				if (hasRobots) B4_LAUNCH(nextRobotCG,ndBlk,128,0,st)(w);
+				const int cur = k & 1;
+				if (hasRobots)
+					B4_LAUNCH((rowsKernel<Hessian, true>), nm, kBlock, 0, st)(w, cur);
+				else
+					B4_LAUNCH((rowsKernel<Hessian, false>), nm, kBlock, 0, st)(w, cur);
+				B4_LAUNCH_COOP(curvature, nb, kBlock, 0, st)(w, cur);
+				if (hasRobots) B4_LAUNCH_COOP(robotCurvature, ndBlk, kBlock, 0, st)(w, cur);
+				B4_LAUNCH_COOP(updateCG, nb, kBlock, 0, st)(w, cur);
+				if (hasRobots) B4_LAUNCH_COOP(updateRobotCG, nrBlk, kRobotBlock, 0, st)(w, cur);
+				if (k + 1 < opt.cgIterations)
+				{
+					B4_LAUNCH(nextCG, nb, kBlock, 0, st)(w, cur);
+					if (hasRobots) B4_LAUNCH(nextRobotCG, ndBlk, kBlock, 0, st)(w, cur);
+				}
 			}
 		}
-		B4_LAUNCH(lineMass,nb,128,0,st)(w);
-		if (hasRobots) B4_LAUNCH(robotLineMass,nrBlk,64,0,st)(w);
-		B4_LAUNCH(lineSlope,np,128,0,st)(w);
-		for (int k=0; k<12; ++k)
 		{
-			B4_LAUNCH(rows<Line>,np,128,0,st)(w);
-			B4_LAUNCH(lineStep,1,1,0,st)(w.state,k==11);
-#ifdef B4_CPU
-			if (w.state->accepted) break;
-#endif
+			B4_PROFILE("primal_newton::lineSearch");
+			B4_LAUNCH_COOP(lineMass, nb, kBlock, 0, st)(w);
+			if (hasRobots) B4_LAUNCH_COOP(robotLineMass, nrBlk, kRobotBlock, 0, st)(w);
+			if (hasRobots)
+				B4_LAUNCH((lineSlopeKernel<true>), nm, kBlock, 0, st)(w);
+			else
+				B4_LAUNCH((lineSlopeKernel<false>), nm, kBlock, 0, st)(w);
+			for (int k = 0; k < 12; ++k)
+			{
+				B4_LAUNCH_COOP(rowsLineKernel, nm, kBlock, 0, st)(w);
+				B4_LAUNCH(lineStep, 1, 1, 0, st)(w.state, k == 11);
+			}
+			B4_LAUNCH(takeStep, nb, kBlock, 0, st)(w);
+			if (hasRobots) B4_LAUNCH(robotTakeStep, ndBlk, kBlock, 0, st)(w);
 		}
-		B4_LAUNCH(takeStep,nb,128,0,st)(w);
-		if (hasRobots) B4_LAUNCH(robotTakeStep,ndBlk,128,0,st)(w);
 	}
-	B4_LAUNCH(apply,nb,128,0,st)(w);
-	if (hasRobots) B4_LAUNCH(applyRobot,nrBlk,64,0,st)(w);
+	{
+		B4_PROFILE("primal_newton::apply");
+		B4_LAUNCH(apply, nb, kBlock, 0, st)(w);
+		if (hasRobots) B4_LAUNCH(applyRobot, nrBlk, kRobotBlock, 0, st)(w);
+	}
 }
+
+#else  // B4_CPU
+
+// ---------------------------------------------------------------------------
+// Native CPU fast path: zero atomics, CSR body/robot gather, bit-identical
+// across arbitrary CPU thread counts (fixed chunking + ordered reductions).
+// ---------------------------------------------------------------------------
+
+constexpr int kCpuChunk = 128;
+
+struct ManifoldWrench
+{
+	float fx, fy, fz;
+	float tax, tay, taz;
+	float tbx, tby, tbz;
+};
+
+struct CpuScratch
+{
+	b4_Array<int> bodyCounts, bodyOffsets, bodyCursor;
+	b4_Array<unsigned int> bodyAdj;
+	b4_Array<int> robotCounts, robotOffsets, robotCursor;
+	b4_Array<unsigned int> robotAdj;
+	b4_Array<ManifoldWrench> wrenches;
+	b4_Array<float> partialsA, partialsB;
+	b4_Array<float> robotPartialsA, robotPartialsB;
+	b4_Array<int> stageBlocks;
+};
+
+template <class T>
+inline void growNoInit(b4_Array<T>& arr, size_t n)
+{
+	if (arr.capacity() < n)
+	{
+		size_t cap = arr.capacity() ? arr.capacity() : 64;
+		while (cap < n) cap += cap / 2;
+		arr.reserve(cap);
+	}
+	arr.resizeNoInit(n);
+}
+
+template <class Fn>
+inline void cpuRunChunks(int count, int chunkSize, Fn&& fn)
+{
+	const int chunks = (count + chunkSize - 1) / chunkSize;
+	if (chunks <= 1)
+	{
+		if (chunks == 1) fn(0);
+		return;
+	}
+	struct Ctx { Fn* fn; };
+	Ctx ctx{&fn};
+	mmp_cpu::parallelFor((size_t)chunks, [](void* p, size_t c) { (*static_cast<Ctx*>(p)->fn)((int)c); }, &ctx);
+}
+
+inline void prepareCpu(const Work& w, int nm, const b4_cuContact4Data* contacts, float dt,
+					   const V* before, const float* qdBefore, const Settings& opt, CpuScratch& sc)
+{
+	const bool hasRobots = w.nr > 0 && w.nd > 0;
+	cpuRunChunks(nm, kCpuChunk, [&](int c) {
+		const int begin = c * kCpuChunk;
+		const int end = (begin + kCpuChunk < nm) ? (begin + kCpuChunk) : nm;
+		if (hasRobots)
+		{
+			for (int m = begin; m < end; ++m)
+				prepareManifold<true>(w, m, contacts, dt, before, qdBefore, opt);
+		}
+		else
+		{
+			for (int m = begin; m < end; ++m)
+				prepareManifold<false>(w, m, contacts, dt, before, qdBefore, opt);
+		}
+	});
+
+	// Build deterministic body CSR adjacency in ascending manifold index order.
+	const int nb = w.nb;
+	growNoInit(sc.bodyCounts, (size_t)nb);
+	growNoInit(sc.bodyOffsets, (size_t)nb + 1);
+	growNoInit(sc.bodyCursor, (size_t)nb);
+	std::memset(sc.bodyCounts.data(), 0, (size_t)nb * sizeof(int));
+
+	if (hasRobots)
+	{
+		growNoInit(sc.robotCounts, (size_t)w.nr);
+		growNoInit(sc.robotOffsets, (size_t)w.nr + 1);
+		growNoInit(sc.robotCursor, (size_t)w.nr);
+		std::memset(sc.robotCounts.data(), 0, (size_t)w.nr * sizeof(int));
+	}
+
+	int* bCounts = sc.bodyCounts.data();
+	int* rCounts = hasRobots ? sc.robotCounts.data() : nullptr;
+	for (int m = 0; m < nm; ++m)
+	{
+		const int4 hdr = w.header[m];
+		if (hdr.z <= 0) continue;
+		const int flags = hdr.w;
+		if (flags & kDynA) ++bCounts[hdr.x];
+		if (flags & kDynB) ++bCounts[hdr.y];
+		if (hasRobots && (flags & (kRobotA | kRobotB)))
+		{
+			const int4 rhdr = w.robotHeader[m];
+			if (flags & kRobotA) ++rCounts[rhdr.x];
+			if (flags & kRobotB) ++rCounts[rhdr.z];
+		}
+	}
+
+	int* bOff = sc.bodyOffsets.data();
+	int* bCur = sc.bodyCursor.data();
+	int totalB = 0;
+	for (int i = 0; i < nb; ++i)
+	{
+		bOff[i] = totalB;
+		bCur[i] = totalB;
+		totalB += bCounts[i];
+	}
+	bOff[nb] = totalB;
+	growNoInit(sc.bodyAdj, (size_t)totalB);
+	unsigned int* bAdj = sc.bodyAdj.data();
+
+	unsigned int* rAdj = nullptr;
+	int* rCur = nullptr;
+	if (hasRobots)
+	{
+		int* rOff = sc.robotOffsets.data();
+		rCur = sc.robotCursor.data();
+		int totalR = 0;
+		for (int i = 0; i < w.nr; ++i)
+		{
+			rOff[i] = totalR;
+			rCur[i] = totalR;
+			totalR += rCounts[i];
+		}
+		rOff[w.nr] = totalR;
+		growNoInit(sc.robotAdj, (size_t)totalR);
+		rAdj = sc.robotAdj.data();
+	}
+
+	for (int m = 0; m < nm; ++m)
+	{
+		const int4 hdr = w.header[m];
+		if (hdr.z <= 0) continue;
+		const int flags = hdr.w;
+		const unsigned int enc = (unsigned int)m << 1;
+		if (flags & kDynA) bAdj[bCur[hdr.x]++] = enc;
+		if (flags & kDynB) bAdj[bCur[hdr.y]++] = enc | 1u;
+		if (hasRobots && (flags & (kRobotA | kRobotB)))
+		{
+			const int4 rhdr = w.robotHeader[m];
+			if (flags & kRobotA) rAdj[rCur[rhdr.x]++] = enc;
+			if (flags & kRobotB) rAdj[rCur[rhdr.z]++] = enc | 1u;
+		}
+	}
+}
+
+template <int phase, bool kHasRobots>
+inline void computeManifoldWrenchRangeCpu(const Work& w, int begin, int end, ManifoldWrench* wrenches)
+{
+	const size_t stride = (size_t)w.stride;
+	for (int m = begin; m < end; ++m)
+	{
+		unsigned int mask = 0u;
+		if (phase == Hessian)
+		{
+			mask = w.activeMask[m];
+			if (!mask) continue;
+		}
+		const int4 hdr = w.header[m];
+		const int count = hdr.z;
+		if (count <= 0) continue;
+
+		const int a = hdr.x, b = hdr.y, flags = hdr.w;
+		V va, vb;
+		if (kHasRobots && (flags & (kRobotA | kRobotB)))
+		{
+			const int4 rhdr = w.robotHeader[m];
+			va = (flags & kRobotA) ? linkSpatialVelocity(w.art, rhdr.x, rhdr.y, w.rvel + w.dofOffsets[rhdr.x], 1) : w.velocity[a];
+			vb = (flags & kRobotB) ? linkSpatialVelocity(w.art, rhdr.z, rhdr.w, w.rvel + w.dofOffsets[rhdr.z], 1) : w.velocity[b];
+		}
+		else
+		{
+			va = w.velocity[a];
+			vb = w.velocity[b];
+		}
+
+		const F n = w.n[m];
+		const F t = w.t[m];
+		const F s = b4_cuCross3(n, t);
+
+		F forceSum = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+		F torqueA = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+		F torqueB = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+		unsigned int newMask = 0u;
+
+		for (int k = 0; k < count; ++k)
+		{
+			const unsigned int pmask = phase == Hessian ? ((mask >> (4 * k)) & 0xFu) : 0xFu;
+			if (phase == Hessian && !pmask) continue;
+
+			const size_t slot = (size_t)k * stride + (size_t)m;
+			const F ra = w.ra[slot];
+			const F rb = w.rb[slot];
+			const float mu = ra.w;
+			const float weight = rb.w;
+
+			const F vrel = (va.linear - vb.linear) + b4_cuCross3(va.angular, ra) - b4_cuCross3(vb.angular, rb);
+			F f = project(n, t, s, mu, vrel);
+
+			if (phase == Gradient)
+			{
+				const F gap = f + w.bias[slot];
+				w.gap[slot] = gap;
+				unsigned int km = 0u;
+				for (int j = 0; j < 4; ++j)
+				{
+					if (gap.s[j] < 0.f)
+					{
+						km |= (1u << j);
+						f.s[j] = weight * gap.s[j];
+					}
+					else
+					{
+						f.s[j] = 0.f;
+					}
+				}
+				newMask |= (km << (4 * k));
+				if (!km) continue;
+			}
+			else
+			{
+				for (int j = 0; j < 4; ++j)
+					f.s[j] = (pmask & (1u << j)) ? (weight * f.s[j]) : 0.f;
+			}
+
+			const F force = n * (f.x + f.y + f.z + f.w) + t * (mu * (f.x - f.y)) + s * (mu * (f.z - f.w));
+			forceSum += force;
+			torqueA += b4_cuCross3(ra, force);
+			torqueB += b4_cuCross3(rb, force);
+		}
+
+		if (phase == Gradient)
+		{
+			w.activeMask[m] = newMask;
+			if (!newMask) continue;
+		}
+		wrenches[m] = {forceSum.x, forceSum.y, forceSum.z,
+					   torqueA.x, torqueA.y, torqueA.z,
+					   torqueB.x, torqueB.y, torqueB.z};
+	}
+}
+
+template <int phase, bool kHasRobots>
+inline void computeManifoldWrenchesCpu(const Work& w, int nm, ManifoldWrench* wrenches)
+{
+	cpuRunChunks(nm, kCpuChunk, [&](int c) {
+		const int begin = c * kCpuChunk;
+		const int end = (begin + kCpuChunk < nm) ? (begin + kCpuChunk) : nm;
+		computeManifoldWrenchRangeCpu<phase, kHasRobots>(w, begin, end, wrenches);
+	});
+}
+
+inline void accumulateBodyWrenches(const Work& w, int i, const int* bOff, const unsigned int* bAdj,
+								   const ManifoldWrench* wrenches, V& acc)
+{
+	const int begin = bOff[i], end = bOff[i + 1];
+	for (int k = begin; k < end; ++k)
+	{
+		const unsigned int e = bAdj[k];
+		const int m = (int)(e >> 1);
+		if (!w.activeMask[m]) continue;
+		const ManifoldWrench& mw = wrenches[m];
+		if ((e & 1u) == 0u)
+		{
+			acc.linear.x += mw.fx; acc.linear.y += mw.fy; acc.linear.z += mw.fz;
+			acc.angular.x += mw.tax; acc.angular.y += mw.tay; acc.angular.z += mw.taz;
+		}
+		else
+		{
+			acc.linear.x -= mw.fx; acc.linear.y -= mw.fy; acc.linear.z -= mw.fz;
+			acc.angular.x -= mw.tbx; acc.angular.y -= mw.tby; acc.angular.z -= mw.tbz;
+		}
+	}
+}
+
+inline void accumulateRobotWrenches(const Work& w, int inst, const int* rOff, const unsigned int* rAdj,
+									const ManifoldWrench* wrenches, float* ry)
+{
+	const int begin = rOff[inst], end = rOff[inst + 1];
+	for (int k = begin; k < end; ++k)
+	{
+		const unsigned int e = rAdj[k];
+		const int m = (int)(e >> 1);
+		if (!w.activeMask[m]) continue;
+		const ManifoldWrench& mw = wrenches[m];
+		const int4 rhdr = w.robotHeader[m];
+		if ((e & 1u) == 0u)
+		{
+			scatterLinkWrench<false>(w.art, rhdr.x, rhdr.y,
+									 b4_cuMakeFloat4(mw.fx, mw.fy, mw.fz, 0.f),
+									 b4_cuMakeFloat4(mw.tax, mw.tay, mw.taz, 0.f), ry);
+		}
+		else
+		{
+			scatterLinkWrench<false>(w.art, rhdr.z, rhdr.w,
+									 b4_cuMakeFloat4(-mw.fx, -mw.fy, -mw.fz, 0.f),
+									 b4_cuMakeFloat4(-mw.tbx, -mw.tby, -mw.tbz, 0.f), ry);
+		}
+	}
+}
+
+void iterateCpu(Work w, int nm, Settings opt, CpuScratch& sc)
+{
+	const int nb = w.nb;
+	const bool hasRobots = w.nr > 0 && w.nd > 0;
+	const int bodyChunks = (nb + kCpuChunk - 1) / kCpuChunk;
+	const int manChunks = (nm + kCpuChunk - 1) / kCpuChunk;
+	const int maxChunks = bodyChunks > manChunks ? bodyChunks : manChunks;
+
+	growNoInit(sc.wrenches, (size_t)nm);
+	growNoInit(sc.partialsA, (size_t)(maxChunks > 0 ? maxChunks : 1));
+	growNoInit(sc.partialsB, (size_t)(maxChunks > 0 ? maxChunks : 1));
+	if (hasRobots)
+	{
+		growNoInit(sc.robotPartialsA, (size_t)w.nr);
+		growNoInit(sc.robotPartialsB, (size_t)w.nr);
+	}
+
+	ManifoldWrench* wrenches = sc.wrenches.data();
+	float* partA = sc.partialsA.data();
+	float* partB = sc.partialsB.data();
+	const int* bOff = sc.bodyOffsets.data();
+	const unsigned int* bAdj = sc.bodyAdj.data();
+	const int* rOff = hasRobots ? sc.robotOffsets.data() : nullptr;
+	const unsigned int* rAdj = hasRobots ? sc.robotAdj.data() : nullptr;
+	State& s = *w.state;
+
+	for (int j = 0; j < opt.iterations; ++j)
+	{
+		{
+			B4_PROFILE("primal_newton::gradient");
+			s.norm[0] = 0.f;
+			// initGradient: velocity = M^-1 x
+			cpuRunChunks(nb, kCpuChunk, [&](int c) {
+				const int begin = c * kCpuChunk;
+				const int end = (begin + kCpuChunk < nb) ? (begin + kCpuChunk) : nb;
+				for (int i = begin; i < end; ++i)
+				{
+					if (isProxy(w, i))
+						w.velocity[i] = {};
+					else
+						w.velocity[i] = applyInverse(w, i, w.x[i]);
+				}
+			});
+			if (hasRobots)
+			{
+				cpuRunChunks(w.nr, 1, [&](int inst) {
+					const int off = w.dofOffsets[inst];
+					solveRobotInverseMass(w.art, inst, w.rx + off, w.rvel + off,
+										  w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+				});
+			}
+
+			// Pass 1: per-manifold gap, activeMask, and wrench
+			if (hasRobots)
+				computeManifoldWrenchesCpu<Gradient, true>(w, nm, wrenches);
+			else
+				computeManifoldWrenchesCpu<Gradient, false>(w, nm, wrenches);
+
+			// Pass 2: fused gradient gather + initCG + norm reduction
+			cpuRunChunks(nb, kCpuChunk, [&](int c) {
+				const int begin = c * kCpuChunk;
+				const int end = (begin + kCpuChunk < nb) ? (begin + kCpuChunk) : nb;
+				float sum = 0.f;
+				for (int i = begin; i < end; ++i)
+				{
+					if (isProxy(w, i))
+					{
+						w.gradient[i] = w.step[i] = w.residual[i] = w.direction[i] = w.product[i] = w.velocity[i] = {};
+						continue;
+					}
+					V g = w.x[i];
+					accumulateBodyWrenches(w, i, bOff, bAdj, wrenches, g);
+					w.gradient[i] = g;
+					const V r = {-g.linear, -g.angular};
+					w.step[i] = {};
+					w.residual[i] = w.direction[i] = r;
+					const V v = applyInverse(w, i, r);
+					w.velocity[i] = v;
+					sum += dot(r, v);
+				}
+				partA[c] = sum;
+			});
+			float norm = 0.f;
+			for (int c = 0; c < bodyChunks; ++c) norm += partA[c];
+
+			if (hasRobots)
+			{
+				float* rPart = sc.robotPartialsA.data();
+				cpuRunChunks(w.nr, 1, [&](int inst) {
+					const int off = w.dofOffsets[inst];
+					const int n = w.dofOffsets[inst + 1] - off;
+					float* rg = w.rgrad + off;
+					for (int d = 0; d < n; ++d) rg[d] = w.rx[off + d];
+					accumulateRobotWrenches(w, inst, rOff, rAdj, wrenches, rg);
+					for (int d = 0; d < n; ++d)
+					{
+						const float r = -rg[d];
+						w.rstep[off + d] = 0.f;
+						w.rres[off + d] = w.rdir[off + d] = r;
+					}
+					solveRobotInverseMass(w.art, inst, w.rres + off, w.rvel + off,
+										  w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+					float localNorm = 0.f;
+					for (int d = 0; d < n; ++d) localNorm += w.rres[off + d] * w.rvel[off + d];
+					rPart[inst] = localNorm;
+				});
+				for (int inst = 0; inst < w.nr; ++inst) norm += rPart[inst];
+			}
+
+			s.norm[0] = norm;
+			if (!j) s.initial = norm;
+			s.done = norm <= fmaxf(1.e-25f, s.initial * opt.tolerance * opt.tolerance);
+			s.threshold = fmaxf(1.e-25f, norm * 1.e-10f);
+			s.solved[0] = s.solved[1] = false;
+			s.accepted = false;
+			s.norm[1] = 0.f;
+			s.curvature[0] = s.curvature[1] = 0.f;
+			s.linear = s.quadratic = s.deriv = s.hess = s.lo = 0.f;
+			s.alpha = s.hi = 1.f;
+		}
+		if (s.done) break;
+
+		{
+			B4_PROFILE("primal_newton::cg");
+			// Keep all worker threads in one spin-barrier region across CG iterations (sticky cache affinity).
+			static constexpr int kStagesPerCg = 9;
+			const int maxItersPerBatch = 65535 / kStagesPerCg;
+			struct CgContext
+			{
+				Work w;
+				int nm, bodyChunks, manChunks, dofChunks;
+				bool hasRobots;
+				ManifoldWrench* wrenches;
+				float *partA, *rPart;
+				const int *bOff, *rOff;
+				const unsigned int *bAdj, *rAdj;
+				State* s;
+				float alphaCG, betaCG;
+			};
+			CgContext cg{w, nm, bodyChunks, manChunks, hasRobots ? (w.nd + kCpuChunk - 1) / kCpuChunk : 0,
+						 hasRobots, wrenches, partA, hasRobots ? sc.robotPartialsA.data() : nullptr,
+						 bOff, rOff, bAdj, rAdj, &s, 0.f, 0.f};
+
+			for (int iterBase = 0; iterBase < opt.cgIterations && !s.solved[0]; iterBase += maxItersPerBatch)
+			{
+				const int batchIters = (opt.cgIterations - iterBase < maxItersPerBatch)
+										   ? (opt.cgIterations - iterBase)
+										   : maxItersPerBatch;
+				const int numStages = batchIters * kStagesPerCg;
+				growNoInit(sc.stageBlocks, (size_t)numStages);
+				int* blk = sc.stageBlocks.data();
+				for (int k = 0; k < batchIters; ++k)
+				{
+					const bool hasNext = (iterBase + k + 1) < opt.cgIterations;
+					const int base = k * kStagesPerCg;
+					blk[base + 0] = manChunks;
+					blk[base + 1] = bodyChunks;
+					blk[base + 2] = hasRobots ? w.nr : 0;
+					blk[base + 3] = 1;  // advanceCG
+					blk[base + 4] = bodyChunks;
+					blk[base + 5] = hasRobots ? w.nr : 0;
+					blk[base + 6] = 1;  // checkCG
+					blk[base + 7] = hasNext ? bodyChunks : 0;
+					blk[base + 8] = (hasNext && hasRobots) ? cg.dofChunks : 0;
+				}
+				mmp_cpu::Stages stages{
+					numStages, blk,
+					[](void* raw, int stage, int block) {
+						CgContext& c = *static_cast<CgContext*>(raw);
+						State& st = *c.s;
+						if (st.solved[0]) return;
+						const int sub = stage % kStagesPerCg;
+						const Work& wk = c.w;
+						if (sub == 0)
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < c.nm) ? (begin + kCpuChunk) : c.nm;
+							if (c.hasRobots)
+								computeManifoldWrenchRangeCpu<Hessian, true>(wk, begin, end, c.wrenches);
+							else
+								computeManifoldWrenchRangeCpu<Hessian, false>(wk, begin, end, c.wrenches);
+						}
+						else if (sub == 1)
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < wk.nb) ? (begin + kCpuChunk) : wk.nb;
+							float sum = 0.f;
+							for (int i = begin; i < end; ++i)
+							{
+								if (isProxy(wk, i)) continue;
+								V prod = wk.direction[i];
+								accumulateBodyWrenches(wk, i, c.bOff, c.bAdj, c.wrenches, prod);
+								wk.product[i] = prod;
+								sum += dot(wk.velocity[i], prod);
+							}
+							c.partA[block] = sum;
+						}
+						else if (sub == 2)
+						{
+							const int inst = block;
+							const int off = wk.dofOffsets[inst];
+							const int n = wk.dofOffsets[inst + 1] - off;
+							float* rp = wk.rprod + off;
+							for (int d = 0; d < n; ++d) rp[d] = wk.rdir[off + d];
+							accumulateRobotWrenches(wk, inst, c.rOff, c.rAdj, c.wrenches, rp);
+							float localCurv = 0.f;
+							for (int d = 0; d < n; ++d) localCurv += wk.rvel[off + d] * rp[d];
+							c.rPart[inst] = localCurv;
+						}
+						else if (sub == 3)
+						{
+							float curv = 0.f;
+							for (int b = 0; b < c.bodyChunks; ++b) curv += c.partA[b];
+							if (c.hasRobots)
+								for (int inst = 0; inst < wk.nr; ++inst) curv += c.rPart[inst];
+							if (!(curv > 0.f))
+							{
+								st.solved[0] = true;
+								return;
+							}
+							c.alphaCG = st.norm[0] / curv;
+							st.norm[1] = st.norm[0];
+						}
+						else if (sub == 4)
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < wk.nb) ? (begin + kCpuChunk) : wk.nb;
+							const float a = c.alphaCG;
+							float sum = 0.f;
+							for (int i = begin; i < end; ++i)
+							{
+								if (isProxy(wk, i)) continue;
+								wk.step[i] = plus(wk.step[i], wk.direction[i], a);
+								const V r = plus(wk.residual[i], wk.product[i], -a);
+								wk.residual[i] = r;
+								sum += dot(r, applyInverse(wk, i, r));
+							}
+							c.partA[block] = sum;
+						}
+						else if (sub == 5)
+						{
+							const int inst = block;
+							const int off = wk.dofOffsets[inst];
+							const int n = wk.dofOffsets[inst + 1] - off;
+							const float a = c.alphaCG;
+							for (int d = 0; d < n; ++d)
+							{
+								wk.rstep[off + d] += a * wk.rdir[off + d];
+								wk.rres[off + d] -= a * wk.rprod[off + d];
+							}
+							solveRobotInverseMass(wk.art, inst, wk.rres + off, wk.rminvr + off,
+												  wk.rz + (size_t)inst * wk.maxBodies, wk.maxBodies);
+							float localNorm = 0.f;
+							for (int d = 0; d < n; ++d) localNorm += wk.rres[off + d] * wk.rminvr[off + d];
+							c.rPart[inst] = localNorm;
+						}
+						else if (sub == 6)
+						{
+							float newNorm = 0.f;
+							for (int b = 0; b < c.bodyChunks; ++b) newNorm += c.partA[b];
+							if (c.hasRobots)
+								for (int inst = 0; inst < wk.nr; ++inst) newNorm += c.rPart[inst];
+							st.norm[0] = newNorm;
+							if (newNorm <= st.threshold)
+							{
+								st.solved[0] = true;
+								return;
+							}
+							c.betaCG = newNorm / st.norm[1];
+						}
+						else if (sub == 7)
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < wk.nb) ? (begin + kCpuChunk) : wk.nb;
+							const float beta = c.betaCG;
+							for (int i = begin; i < end; ++i)
+							{
+								if (isProxy(wk, i)) continue;
+								const V d = plus(wk.residual[i], wk.direction[i], beta);
+								wk.direction[i] = d;
+								wk.velocity[i] = applyInverse(wk, i, d);
+							}
+						}
+						else
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < wk.nd) ? (begin + kCpuChunk) : wk.nd;
+							const float beta = c.betaCG;
+							for (int d = begin; d < end; ++d)
+							{
+								wk.rdir[d] = wk.rres[d] + beta * wk.rdir[d];
+								wk.rvel[d] = wk.rminvr[d] + beta * wk.rvel[d];
+							}
+						}
+					},
+					&cg};
+				mmp_cpu::runStages(stages);
+			}
+		}
+
+		{
+			B4_PROFILE("primal_newton::lineSearch");
+			// lineMass + lineSlope + 12 line-search steps + takeStep in one runStages call.
+			struct LineContext
+			{
+				Work w;
+				int nm, bodyChunks, manChunks, dofChunks;
+				bool hasRobots;
+				float *partA, *partB, *rPartA, *rPartB;
+				State* s;
+			};
+			LineContext lc{w, nm, bodyChunks, manChunks, hasRobots ? (w.nd + kCpuChunk - 1) / kCpuChunk : 0,
+						   hasRobots, partA, partB,
+						   hasRobots ? sc.robotPartialsA.data() : nullptr,
+						   hasRobots ? sc.robotPartialsB.data() : nullptr, &s};
+			// Stages: 0=lineMass, 1=robotLineMass, 2=sumLineMass, 3=lineSlope,
+			//         4..27 = 12 x (evalLine, lineStep), 28=takeStep, 29=robotTakeStep
+			int lBlocks[30];
+			lBlocks[0] = bodyChunks;
+			lBlocks[1] = hasRobots ? w.nr : 0;
+			lBlocks[2] = 1;
+			lBlocks[3] = manChunks;
+			for (int k = 0; k < 12; ++k)
+			{
+				lBlocks[4 + 2 * k] = manChunks;
+				lBlocks[5 + 2 * k] = 1;
+			}
+			lBlocks[28] = bodyChunks;
+			lBlocks[29] = hasRobots ? lc.dofChunks : 0;
+			mmp_cpu::Stages lStages{
+				30, lBlocks,
+				[](void* raw, int stage, int block) {
+					LineContext& c = *static_cast<LineContext*>(raw);
+					const Work& wk = c.w;
+					State& st = *c.s;
+					if (stage == 0)
+					{
+						const int begin = block * kCpuChunk;
+						const int end = (begin + kCpuChunk < wk.nb) ? (begin + kCpuChunk) : wk.nb;
+						float lin = 0.f, quad = 0.f;
+						for (int i = begin; i < end; ++i)
+						{
+							if (isProxy(wk, i)) continue;
+							const V v = applyInverse(wk, i, wk.step[i]);
+							wk.velocity[i] = v;
+							lin += dot(wk.x[i], v);
+							quad += dot(wk.step[i], v);
+						}
+						c.partA[block] = lin;
+						c.partB[block] = quad;
+					}
+					else if (stage == 1)
+					{
+						const int inst = block;
+						const int off = wk.dofOffsets[inst];
+						const int n = wk.dofOffsets[inst + 1] - off;
+						solveRobotInverseMass(wk.art, inst, wk.rstep + off, wk.rvel + off,
+											  wk.rz + (size_t)inst * wk.maxBodies, wk.maxBodies);
+						float rl = 0.f, rq = 0.f;
+						for (int d = 0; d < n; ++d)
+						{
+							const float v = wk.rvel[off + d];
+							rl += wk.rx[off + d] * v;
+							rq += wk.rstep[off + d] * v;
+						}
+						c.rPartA[inst] = rl;
+						c.rPartB[inst] = rq;
+					}
+					else if (stage == 2)
+					{
+						float lin = 0.f, quad = 0.f;
+						for (int b = 0; b < c.bodyChunks; ++b) { lin += c.partA[b]; quad += c.partB[b]; }
+						if (c.hasRobots)
+							for (int inst = 0; inst < wk.nr; ++inst) { lin += c.rPartA[inst]; quad += c.rPartB[inst]; }
+						st.linear = lin;
+						st.quadratic = quad;
+					}
+					else if (stage == 3)
+					{
+						const int begin = block * kCpuChunk;
+						const int end = (begin + kCpuChunk < c.nm) ? (begin + kCpuChunk) : c.nm;
+						const size_t stride = (size_t)wk.stride;
+						for (int m = begin; m < end; ++m)
+						{
+							const int4 hdr = wk.header[m];
+							const int count = hdr.z;
+							if (count <= 0) continue;
+							const int a = hdr.x, b = hdr.y, flags = hdr.w;
+							V va, vb;
+							if (c.hasRobots && (flags & (kRobotA | kRobotB)))
+							{
+								const int4 rhdr = wk.robotHeader[m];
+								va = (flags & kRobotA) ? linkSpatialVelocity(wk.art, rhdr.x, rhdr.y, wk.rvel + wk.dofOffsets[rhdr.x], 1) : wk.velocity[a];
+								vb = (flags & kRobotB) ? linkSpatialVelocity(wk.art, rhdr.z, rhdr.w, wk.rvel + wk.dofOffsets[rhdr.z], 1) : wk.velocity[b];
+							}
+							else
+							{
+								va = wk.velocity[a];
+								vb = wk.velocity[b];
+							}
+							const F n = wk.n[m];
+							const F t = wk.t[m];
+							const F scross = b4_cuCross3(n, t);
+							for (int pt = 0; pt < count; ++pt)
+							{
+								const size_t slot = (size_t)pt * stride + (size_t)m;
+								const F ra = wk.ra[slot];
+								const F rb = wk.rb[slot];
+								const F vrel = (va.linear - vb.linear) + b4_cuCross3(va.angular, ra) - b4_cuCross3(vb.angular, rb);
+								wk.slope[slot] = project(n, t, scross, ra.w, vrel);
+							}
+						}
+					}
+					else if (stage < 28)
+					{
+						if (st.accepted) return;
+						if ((stage & 1) == 0)
+						{
+							const int begin = block * kCpuChunk;
+							const int end = (begin + kCpuChunk < c.nm) ? (begin + kCpuChunk) : c.nm;
+							const float alpha = st.alpha;
+							const size_t stride = (size_t)wk.stride;
+							float gSum = 0.f, hSum = 0.f;
+							for (int m = begin; m < end; ++m)
+							{
+								const F wt = wk.lineWeight[m];
+								for (int pt = 0; pt < 4; ++pt)
+								{
+									const float wpt = wt.s[pt];
+									if (wpt == 0.f) break;
+									const size_t slot = (size_t)pt * stride + (size_t)m;
+									const F gap = wk.gap[slot];
+									const F slope = wk.slope[slot];
+									float g = 0.f, h = 0.f;
+									for (int e = 0; e < 4; ++e)
+									{
+										const float sl = slope.s[e];
+										const float gp = gap.s[e] + alpha * sl;
+										if (gp < 0.f) { g += gp * sl; h += sl * sl; }
+									}
+									gSum += wpt * g;
+									hSum += wpt * h;
+								}
+							}
+							c.partA[block] = gSum;
+							c.partB[block] = hSum;
+						}
+						else
+						{
+							float deriv = 0.f, hess = 0.f;
+							for (int b = 0; b < c.manChunks; ++b) { deriv += c.partA[b]; hess += c.partB[b]; }
+							const float g = st.linear + st.alpha * st.quadratic + deriv;
+							if ((st.alpha == 1.f && g <= 0.f) || fabsf(g) <= 1.e-6f * st.quadratic)
+							{
+								st.accepted = true;
+								return;
+							}
+							if (g > 0.f) st.hi = st.alpha; else st.lo = st.alpha;
+							float aNext = st.alpha - g / fmaxf(1.e-30f, st.quadratic + hess);
+							if (!(aNext > st.lo && aNext < st.hi)) aNext = .5f * (st.lo + st.hi);
+							st.alpha = (stage == 27) ? st.lo : aNext;
+						}
+					}
+					else if (stage == 28)
+					{
+						const int begin = block * kCpuChunk;
+						const int end = (begin + kCpuChunk < wk.nb) ? (begin + kCpuChunk) : wk.nb;
+						const float alphaFinal = st.alpha;
+						for (int i = begin; i < end; ++i)
+							if (!isProxy(wk, i))
+								wk.x[i] = plus(wk.x[i], wk.step[i], alphaFinal);
+					}
+					else
+					{
+						const int begin = block * kCpuChunk;
+						const int end = (begin + kCpuChunk < wk.nd) ? (begin + kCpuChunk) : wk.nd;
+						const float alphaFinal = st.alpha;
+						for (int d = begin; d < end; ++d)
+							wk.rx[d] += alphaFinal * wk.rstep[d];
+					}
+				},
+				&lc};
+			mmp_cpu::runStages(lStages);
+		}
+	}
+
+	{
+		B4_PROFILE("primal_newton::apply");
+		cpuRunChunks(nb, kCpuChunk, [&](int c) {
+			const int begin = c * kCpuChunk;
+			const int end = (begin + kCpuChunk < nb) ? (begin + kCpuChunk) : nb;
+			for (int i = begin; i < end; ++i)
+			{
+				if (isProxy(w, i) || w.bodies[i].m_invMass <= 0.f) continue;
+				const V dv = applyInverse(w, i, w.x[i]);
+				w.bodies[i].m_linVel += dv.linear;
+				w.bodies[i].m_angVel += dv.angular;
+			}
+		});
+		if (hasRobots)
+		{
+			cpuRunChunks(w.nr, 1, [&](int inst) {
+				const int off = w.dofOffsets[inst];
+				const int n = w.dofOffsets[inst + 1] - off;
+				solveRobotInverseMass(w.art, inst, w.rx + off, w.rvel + off,
+									  w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
+				const ArtInstance& r = w.art.instances[inst];
+				for (int d = 0; d < n; ++d)
+					r.qd[d * r.stride] += w.rvel[off + d];
+			});
+		}
+	}
+}
+#endif  // B4_CPU
+
 }} // namespace b4_cuda::primal
 using namespace b4_cuda::primal;
 
@@ -804,11 +1981,26 @@ struct b4_GpuPrimalNewtonSolverCUDA::Data
 	b4_CudaArray<V> vectors, before;
 	b4_CudaArray<float> robotVectors, qdBefore;
 	b4_CudaArray<spatial::Vec> robotScratch;
-	b4_CudaArray<Point> points;
+	b4_CudaArray<int4> manifoldHeader, robotHeader;
+	b4_CudaArray<unsigned int> activeMask;
+	b4_CudaArray<F> manifoldFloats;
 	b4_CudaArray<State> state;
 	b4_CudaGraphRegionCUDA graph;
+#ifdef B4_CPU
+	CpuScratch cpu;
+#endif
 	explicit Data(cudaStream_t st)
-		: stream(st), vectors(st), before(st), robotVectors(st), qdBefore(st), robotScratch(st), points(st), state(st)
+		: stream(st),
+		  vectors(st),
+		  before(st),
+		  robotVectors(st),
+		  qdBefore(st),
+		  robotScratch(st),
+		  manifoldHeader(st),
+		  robotHeader(st),
+		  activeMask(st),
+		  manifoldFloats(st),
+		  state(st)
 	{
 	}
 };
@@ -865,6 +2057,7 @@ void b4_GpuPrimalNewtonSolverCUDA::setSettings(const Settings& s)
 
 void b4_GpuPrimalNewtonSolverCUDA::predict(const b4_GpuStepSolverArgsCUDA& a)
 {
+	B4_PROFILE("primal_newton::predict");
 	if (!(a.timeStep > 0.f) || !std::isfinite(a.timeStep) || a.numBodies < 0 ||
 		a.numContacts < 0 || a.numContacts > INT_MAX/4 || (a.numContacts && !a.contacts) || a.stream != m_data->stream)
 	{
@@ -919,22 +2112,48 @@ void b4_GpuPrimalNewtonSolverCUDA::solveVelocities(const b4_GpuStepSolverArgsCUD
 		return;
 	}
 	auto& d = *m_data;
-	size_t n = a.numBodies;
-	int np = 4*a.numContacts;
-	d.vectors.resize(7*n,false);
-	d.points.resize(np,false);
-	d.state.resize(1,false);
+	const size_t n = (size_t)a.numBodies;
+	const int nmCap = a.numContacts;
+#ifdef B4_CPU
+	int nmActual = a.gNumContacts ? *a.gNumContacts : nmCap;
+	if (nmActual < 0) nmActual = 0;
+	if (nmActual > nmCap) nmActual = nmCap;
+	if (nmActual == 0) return;
+	const int nm = nmActual;
+#else
+	const int nm = nmCap;
+#endif
+	const int stride = (nm + 31) & ~31;
+
+	d.vectors.resize(7 * n, false);
+	d.manifoldHeader.resize((size_t)nm, false);
+	d.activeMask.resize((size_t)nm, false);
+	d.manifoldFloats.resize((size_t)kFloatPlanes * (size_t)stride, false);
+	d.state.resize(1, false);
 	d.vectors.fillZeroAsync(n);
 	d.state.fillZeroAsync(1);
 	V* v = d.vectors.getDeviceBuffer();
+	F* mf = d.manifoldFloats.getDeviceBuffer();
+	const size_t st = (size_t)stride;
 
 	Work w{};
 	w.nb = a.numBodies;
-	w.np = np;
+	w.nm = nm;
+	w.stride = stride;
+	w.numContacts = a.gNumContacts;
 	w.x = v; w.velocity = v + n; w.gradient = v + 2*n; w.residual = v + 3*n;
 	w.direction = v + 4*n; w.product = v + 5*n; w.step = v + 6*n;
 	w.state = d.state.getDeviceBuffer();
-	w.points = d.points.getDeviceBuffer();
+	w.header = d.manifoldHeader.getDeviceBuffer();
+	w.activeMask = d.activeMask.getDeviceBuffer();
+	w.n = mf;
+	w.t = mf + st;
+	w.ra = mf + 2 * st;
+	w.rb = mf + 6 * st;
+	w.bias = mf + 10 * st;
+	w.gap = mf + 14 * st;
+	w.slope = mf + 18 * st;
+	w.lineWeight = mf + 22 * st;
 	w.bodies = reinterpret_cast<b4_RigidBodyCL*>(a.bodies);
 	w.inertia = reinterpret_cast<const BodyInertia*>(a.inertias);
 
@@ -947,11 +2166,13 @@ void b4_GpuPrimalNewtonSolverCUDA::solveVelocities(const b4_GpuStepSolverArgsCUD
 		d.robotVectors.resize(8 * (size_t)nd, false);
 		d.robotVectors.fillZeroAsync(nd);
 		d.robotScratch.resize((size_t)tbl.numInstances * maxBodies, false);
+		d.robotHeader.resize((size_t)nm, false);
 		float* rv = d.robotVectors.getDeviceBuffer();
 		w.nr = tbl.numInstances;
 		w.nd = nd;
 		w.maxBodies = maxBodies;
 		w.art = tbl;
+		w.robotHeader = d.robotHeader.getDeviceBuffer();
 		w.dofOffsets = art->getDofOffsetsGpu();
 		w.rx = rv;
 		w.rvel = rv + nd;
@@ -964,33 +2185,60 @@ void b4_GpuPrimalNewtonSolverCUDA::solveVelocities(const b4_GpuStepSolverArgsCUD
 		w.rz = d.robotScratch.getDeviceBuffer();
 	}
 
-	auto contacts = reinterpret_cast<const b4_cuContact4Data*>(a.contacts);
-	B4_LAUNCH(prepare,1+(np-1)/128,128,0,a.stream)(
-		w, contacts, a.gNumContacts, a.timeStep, d.before.getDeviceBuffer(),
-		w.nd > 0 ? d.qdBefore.getDeviceBuffer() : nullptr, m_settings);
+	const auto* contacts = reinterpret_cast<const b4_cuContact4Data*>(a.contacts);
+#ifdef B4_CPU
+	{
+		B4_PROFILE("primal_newton::prepare");
+		prepareCpu(w, nm, contacts, a.timeStep, d.before.getDeviceBuffer(),
+				   w.nd > 0 ? d.qdBefore.getDeviceBuffer() : nullptr, m_settings, d.cpu);
+	}
+	{
+		B4_PROFILE("primal_newton::iterate");
+		iterateCpu(w, nm, m_settings, d.cpu);
+	}
+#else
+	{
+		B4_PROFILE("primal_newton::prepare");
+		if (w.nr > 0 && w.nd > 0)
+			B4_LAUNCH((prepareKernel<true>), 1 + (nm - 1) / kBlock, kBlock, 0, a.stream)(
+				w, contacts, a.timeStep, d.before.getDeviceBuffer(), d.qdBefore.getDeviceBuffer(), m_settings);
+		else
+			B4_LAUNCH((prepareKernel<false>), 1 + (nm - 1) / kBlock, kBlock, 0, a.stream)(
+				w, contacts, a.timeStep, d.before.getDeviceBuffer(), nullptr, m_settings);
+	}
 	// Cache only the iterative part. Geometry, dt, gravity, material and
 	// contact-buffer changes are consumed by prepare outside the graph.
 	unsigned long long key = 1469598103934665603ULL;
 	auto mix = [&](size_t x) { key = (key ^ x)*1099511628211ULL; };
-	mix(n); mix(np); mix(size_t(v)); mix(size_t(w.state)); mix(size_t(w.points));
-	mix(size_t(w.bodies)); mix(size_t(w.inertia));
+	mix(n); mix((size_t)nm); mix((size_t)stride); mix(size_t(w.numContacts));
+	mix(size_t(v)); mix(size_t(w.state)); mix(size_t(w.header)); mix(size_t(w.activeMask));
+	mix(size_t(mf)); mix(size_t(w.bodies)); mix(size_t(w.inertia));
 	mix(size_t(w.nr)); mix(size_t(w.nd)); mix(size_t(w.maxBodies));
-	mix(size_t(w.rx)); mix(size_t(w.rz)); mix(size_t(w.dofOffsets));
+	mix(size_t(w.robotHeader)); mix(size_t(w.rx)); mix(size_t(w.rz)); mix(size_t(w.dofOffsets));
 	mix(size_t(w.art.instances)); mix(size_t(w.art.bodyLinks));
 	cudaStreamCaptureStatus capture;
 	B4_CUDA_CHECK(cudaStreamIsCapturing(a.stream,&capture));
-	bool cache = capture == cudaStreamCaptureStatusNone && !std::getenv("B4_DISABLE_SOLVER_GRAPHS");
+	const bool profiling = b4_HasCustomProfileZoneFunc() != 0;
+	bool cache = capture == cudaStreamCaptureStatusNone && !profiling && !std::getenv("B4_DISABLE_SOLVER_GRAPHS");
 	if (art && !art->empty() && !art->capturable())
 		cache = false;
-	d.graph.runCached(a.stream,cache,key,[&] { iterate(w,m_settings,a.stream); });
+	{
+		B4_PROFILE("primal_newton::iterate");
+		d.graph.runCached(a.stream,cache,key,[&] { iterateCuda(w,m_settings,a.stream); });
+	}
+#endif
 }
 
 void b4_GpuPrimalNewtonSolverCUDA::solveAndIntegrate(const b4_GpuStepSolverArgsCUDA& a)
 {
+	B4_PROFILE("primal_newton");
 	predict(a);
 	solveVelocities(a);
-	dvi::advancePoses(a.numBodies,reinterpret_cast<b4_RigidBodyCL*>(a.bodies),a.timeStep,a.angularDamping,a.stream);
-	b4_GpuArticulationsCUDA* art = m_data->articulations;
-	if (art && !art->empty())
-		art->finishPrimalStep(a.timeStep, a.gravity, a.bodies, a.stream);
+	{
+		B4_PROFILE("primal_newton::integrate");
+		dvi::advancePoses(a.numBodies,reinterpret_cast<b4_RigidBodyCL*>(a.bodies),a.timeStep,a.angularDamping,a.stream);
+		b4_GpuArticulationsCUDA* art = m_data->articulations;
+		if (art && !art->empty())
+			art->finishPrimalStep(a.timeStep, a.gravity, a.bodies, a.stream);
+	}
 }
