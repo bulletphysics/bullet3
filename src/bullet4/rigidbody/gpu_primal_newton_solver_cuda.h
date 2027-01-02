@@ -6,6 +6,7 @@
 #include "gpu_step_solver_cuda.h"
 
 class b4_GpuArticulationsCUDA;
+struct b4_GpuGenericConstraint;
 
 // TDS primal contact model on Bullet 4's general two-body contact graph,
 // coupled with reduced-coordinate articulated robots (b4_GpuArticulationsCUDA).
@@ -29,6 +30,7 @@ public:
 	const Settings& settings() const { return m_settings; }
 	void setSettings(const Settings& settings);
 	void setArticulations(b4_GpuArticulationsCUDA* articulations);
+	void setPoint2PointJoints(const b4_GpuGenericConstraint* joints, int numJoints);
 	void solveAndIntegrate(const b4_GpuStepSolverArgsCUDA& args) override;
 	// Call once before any joint coupling sweeps. The reference acceleration
 	// depends on the velocity at the start of the step.
