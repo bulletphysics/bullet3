@@ -12,6 +12,10 @@
 // robot's O(n) ABA inverse mass operator (or L^-1 D^-1 L^-T for external
 // robots), needing only one M^-1 evaluation per CG iteration.
 
+#ifndef B4_CPU
+#include <cub/device/device_scan.cuh>  //	(first: CCCL before Bullet 4 headers' macros)
+#endif
+
 #include "bullet4/rigidbody/gpu_primal_newton_solver_cuda.h"
 #include "bullet4/rigidbody/gpu_articulations_cuda.h"
 #include "bullet4/parallel/cuda_graph_region_cuda.h"
@@ -62,7 +66,12 @@ struct State
 //   [14..17] gap[0..3]  4-edge pyramid gap (written in Gradient, read in Line)
 //   [18..21] slope[0..3] 4-edge pyramid slope (written in lineSlope, read in Line)
 //   [22]     lineWeight weights of the up to 4 compacted points in xyzw (0 past count)
+//   [23..25] wForce, wTorqueA, wTorqueB (CUDA deterministic CSR gather wrench planes)
+#ifdef B4_CPU
 constexpr int kFloatPlanes = 23;
+#else
+constexpr int kFloatPlanes = 26;
+#endif
 
 struct Work
 {
@@ -82,6 +91,16 @@ struct Work
 	const int* dofOffsets;
 	float *rx, *rvel, *rgrad, *rres, *rdir, *rprod, *rstep, *rminvr;
 	spatial::Vec* rz;  // nr * maxBodies scratch for O(n) ABA M^-1
+#ifndef B4_CPU
+	// Deterministic CUDA CSR gather & block-partial reduction buffers (zero float atomics).
+	F *wForce, *wTorqueA, *wTorqueB;
+	int *bodyCounts, *bodyOffsets, *bodyCursor;
+	unsigned int* bodyAdj;
+	int *robotCounts, *robotOffsets, *robotCursor;
+	unsigned int* robotAdj;
+	float *partialsA, *partialsB, *robotPartialsA, *robotPartialsB;
+	int nbBlk, nrBlk, ndBlk;
+#endif
 };
 
 __device__ __forceinline__ int activeManifolds(const Work& w)
@@ -103,10 +122,6 @@ __device__ __forceinline__ V applyInverse(const Work& w, int i, V v)
 	const auto& m = w.inertia[i].m_invInertiaWorld.m_row;
 	return {v.linear*w.bodies[i].m_invMass, b4_cuMakeFloat4(b4_cuDot3F4(m[0],v.angular),
 		b4_cuDot3F4(m[1],v.angular), b4_cuDot3F4(m[2],v.angular))};
-}
-__device__ __forceinline__ void add(F& a, F b)
-{
-	atomicAdd(&a.x,b.x); atomicAdd(&a.y,b.y); atomicAdd(&a.z,b.z);
 }
 __device__ __forceinline__ F project(F n, F t, F s, float mu, F v)
 {
@@ -146,6 +161,33 @@ __device__ __forceinline__ float blockReduceSum(float v)
 		if (kWarps > 1) v += __shfl_down_sync(0xffffffffu, v, 1);
 	}
 	return v;
+}
+
+template <int kBlockThreads>
+__device__ __forceinline__ float reducePartialsBroadcast(const float* a, int na, const float* b, int nb)
+{
+	constexpr int kWarps = kBlockThreads / 32;
+	__shared__ float shared[kWarps];
+	float v = 0.f;
+	for (int i = threadIdx.x; i < na; i += kBlockThreads) v += a[i];
+	for (int i = threadIdx.x; i < nb; i += kBlockThreads) v += b[i];
+	const int lane = threadIdx.x & 31;
+	const int warp = threadIdx.x >> 5;
+	v = warpReduceSum(v);
+	if (lane == 0) shared[warp] = v;
+	__syncthreads();
+	if (warp == 0)
+	{
+		v = (lane < kWarps) ? shared[lane] : 0.f;
+		if (kWarps > 16) v += __shfl_down_sync(0xffffffffu, v, 16);
+		if (kWarps > 8) v += __shfl_down_sync(0xffffffffu, v, 8);
+		if (kWarps > 4) v += __shfl_down_sync(0xffffffffu, v, 4);
+		if (kWarps > 2) v += __shfl_down_sync(0xffffffffu, v, 2);
+		if (kWarps > 1) v += __shfl_down_sync(0xffffffffu, v, 1);
+		if (lane == 0) shared[0] = v;
+	}
+	__syncthreads();
+	return shared[0];
 }
 
 template <int kBlockThreads>
@@ -222,7 +264,6 @@ __device__ V linkSpatialVelocity(const ArtTables& t, int inst, int link, const f
 
 // Scatter combined 6D wrench (forceSum, momentAboutOrigin) on robot link into generalized impulse y.
 // Uses dot(v_dof + cross(w_dof, r), f) = dot(v_dof, f) + dot(w_dof, cross(r, f)).
-template <bool kAtomic>
 __device__ void scatterLinkWrench(const ArtTables& t, int inst, int link, F forceSum, F momentSum, float* y)
 {
 	const ArtInstance& r = t.instances[inst];
@@ -234,11 +275,7 @@ __device__ void scatterLinkWrench(const ArtTables& t, int inst, int link, F forc
 	for (int c = 0; c < len; ++c)
 	{
 		const int dof = chain[c];
-		const float tau = spatial::dot3(artAxisLinear(r, dof), f3) + spatial::dot3(artAxisAngular(r, dof), m3);
-		if (kAtomic)
-			atomicAdd(&y[dof], tau);
-		else
-			y[dof] += tau;
+		y[dof] += spatial::dot3(artAxisLinear(r, dof), f3) + spatial::dot3(artAxisAngular(r, dof), m3);
 	}
 }
 
@@ -588,7 +625,7 @@ __global__ void saveRobotVelocity(ArtTables art, const int* dofOffsets, float* q
 enum Phase { Gradient, Hessian };
 
 // ---------------------------------------------------------------------------
-// CUDA kernels (block-reduced scalar atomics, per-manifold SoA rows)
+// Deterministic CUDA kernels (zero float atomics: sorted CSR gather + ordered block partials)
 // ---------------------------------------------------------------------------
 #ifndef B4_CPU
 
@@ -602,10 +639,91 @@ __global__ void prepareKernel(Work w, const b4_cuContact4Data* contacts, float d
 	const int m = blockIdx.x * blockDim.x + threadIdx.x;
 	if (m >= activeManifolds(w)) return;
 	prepareManifold<kHasRobots>(w, m, contacts, dt, before, qdBefore, opt);
+	const int4 hdr = w.header[m];
+	if (hdr.z <= 0) return;
+	const int flags = hdr.w;
+	if (flags & kDynA) atomicAdd(&w.bodyCounts[hdr.x], 1);
+	if (flags & kDynB) atomicAdd(&w.bodyCounts[hdr.y], 1);
+	if (kHasRobots && (flags & (kRobotA | kRobotB)))
+	{
+		const int4 rhdr = w.robotHeader[m];
+		if (flags & kRobotA) atomicAdd(&w.robotCounts[rhdr.x], 1);
+		if (flags & kRobotB) atomicAdd(&w.robotCounts[rhdr.z], 1);
+	}
+}
+
+template <bool kHasRobots>
+__global__ void fillAdjKernel(Work w)
+{
+	const int m = blockIdx.x * blockDim.x + threadIdx.x;
+	if (m >= activeManifolds(w)) return;
+	const int4 hdr = w.header[m];
+	if (hdr.z <= 0) return;
+	const int flags = hdr.w;
+	const unsigned int enc = ((unsigned int)m) << 1;
+	if (flags & kDynA) w.bodyAdj[atomicAdd(&w.bodyCursor[hdr.x], 1)] = enc;
+	if (flags & kDynB) w.bodyAdj[atomicAdd(&w.bodyCursor[hdr.y], 1)] = enc | 1u;
+	if (kHasRobots && (flags & (kRobotA | kRobotB)))
+	{
+		const int4 rhdr = w.robotHeader[m];
+		if (flags & kRobotA) w.robotAdj[atomicAdd(&w.robotCursor[rhdr.x], 1)] = enc;
+		if (flags & kRobotB) w.robotAdj[atomicAdd(&w.robotCursor[rhdr.z], 1)] = enc | 1u;
+	}
+}
+
+__device__ void sortU32Slice(unsigned int* arr, int n)
+{
+	if (n <= 1) return;
+	if (n <= 32)
+	{
+		for (int i = 1; i < n; ++i)
+		{
+			const unsigned int key = arr[i];
+			int j = i - 1;
+			while (j >= 0 && arr[j] > key)
+			{
+				arr[j + 1] = arr[j];
+				--j;
+			}
+			arr[j + 1] = key;
+		}
+		return;
+	}
+	// In-place max-heapsort (O(n log n), zero auxiliary memory).
+	auto siftDown = [&](int start, int end) {
+		int root = start;
+		while (2 * root + 1 < end)
+		{
+			int child = 2 * root + 1;
+			if (child + 1 < end && arr[child] < arr[child + 1]) ++child;
+			if (arr[root] >= arr[child]) break;
+			const unsigned int tmp = arr[root];
+			arr[root] = arr[child];
+			arr[child] = tmp;
+			root = child;
+		}
+	};
+	for (int start = n / 2 - 1; start >= 0; --start)
+		siftDown(start, n);
+	for (int end = n - 1; end > 0; --end)
+	{
+		const unsigned int tmp = arr[0];
+		arr[0] = arr[end];
+		arr[end] = tmp;
+		siftDown(0, end);
+	}
+}
+
+__global__ void sortAdjKernel(int count, const int* offsets, unsigned int* adj)
+{
+	const int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= count) return;
+	const int begin = offsets[i], end = offsets[i + 1];
+	sortU32Slice(adj + begin, end - begin);
 }
 
 template <int phase, bool kHasRobots>
-__global__ void rowsKernel(Work w, int slot)
+__global__ void rowsWrenchKernel(Work w, int slot)
 {
 	const auto& state = *w.state;
 	if (state.done || (phase == Hessian && state.solved[slot])) return;
@@ -623,11 +741,10 @@ __global__ void rowsKernel(Work w, int slot)
 	if (count <= 0) return;
 
 	const int a = hdr.x, b = hdr.y, flags = hdr.w;
-	int4 rhdr = make_int4(-1, -1, -1, -1);
 	V va, vb;
 	if (kHasRobots && (flags & (kRobotA | kRobotB)))
 	{
-		rhdr = w.robotHeader[m];
+		const int4 rhdr = w.robotHeader[m];
 		va = (flags & kRobotA) ? linkSpatialVelocity(w.art, rhdr.x, rhdr.y, w.rvel + w.dofOffsets[rhdr.x], 1) : w.velocity[a];
 		vb = (flags & kRobotB) ? linkSpatialVelocity(w.art, rhdr.z, rhdr.w, w.rvel + w.dofOffsets[rhdr.z], 1) : w.velocity[b];
 	}
@@ -652,9 +769,9 @@ __global__ void rowsKernel(Work w, int slot)
 		const unsigned int pmask = phase == Hessian ? ((mask >> (4 * k)) & 0xFu) : 0xFu;
 		if (phase == Hessian && !pmask) continue;
 
-		const size_t slot = (size_t)k * stride + (size_t)m;
-		const F ra = w.ra[slot];
-		const F rb = w.rb[slot];
+		const size_t pSlot = (size_t)k * stride + (size_t)m;
+		const F ra = w.ra[pSlot];
+		const F rb = w.rb[pSlot];
 		const float mu = ra.w;
 		const float weight = rb.w;
 
@@ -663,8 +780,8 @@ __global__ void rowsKernel(Work w, int slot)
 
 		if (phase == Gradient)
 		{
-			const F gap = f + w.bias[slot];
-			w.gap[slot] = gap;
+			const F gap = f + w.bias[pSlot];
+			w.gap[pSlot] = gap;
 			unsigned int km = 0u;
 			#pragma unroll
 			for (int j = 0; j < 4; ++j)
@@ -701,25 +818,49 @@ __global__ void rowsKernel(Work w, int slot)
 		if (!newMask) return;
 	}
 
-	V* y = phase == Gradient ? w.gradient : w.product;
-	float* ry = phase == Gradient ? w.rgrad : w.rprod;
-	if (kHasRobots && (flags & kRobotA))
+	w.wForce[m] = forceSum;
+	w.wTorqueA[m] = torqueA;
+	w.wTorqueB[m] = torqueB;
+}
+
+__device__ __forceinline__ void accumulateBodyWrenchesGpu(const Work& w, int i, V& acc)
+{
+	const int begin = w.bodyOffsets[i], end = w.bodyOffsets[i + 1];
+	for (int k = begin; k < end; ++k)
 	{
-		scatterLinkWrench<true>(w.art, rhdr.x, rhdr.y, forceSum, torqueA, ry + w.dofOffsets[rhdr.x]);
+		const unsigned int e = w.bodyAdj[k];
+		const int m = (int)(e >> 1);
+		if (!w.activeMask[m]) continue;
+		const F f = w.wForce[m];
+		if ((e & 1u) == 0u)
+		{
+			const F ta = w.wTorqueA[m];
+			acc.linear.x += f.x; acc.linear.y += f.y; acc.linear.z += f.z;
+			acc.angular.x += ta.x; acc.angular.y += ta.y; acc.angular.z += ta.z;
+		}
+		else
+		{
+			const F tb = w.wTorqueB[m];
+			acc.linear.x -= f.x; acc.linear.y -= f.y; acc.linear.z -= f.z;
+			acc.angular.x -= tb.x; acc.angular.y -= tb.y; acc.angular.z -= tb.z;
+		}
 	}
-	else if (flags & kDynA)
+}
+
+__device__ __forceinline__ void accumulateRobotWrenchesGpu(const Work& w, int inst, float* ry)
+{
+	const int begin = w.robotOffsets[inst], end = w.robotOffsets[inst + 1];
+	for (int k = begin; k < end; ++k)
 	{
-		add(y[a].linear, forceSum);
-		add(y[a].angular, torqueA);
-	}
-	if (kHasRobots && (flags & kRobotB))
-	{
-		scatterLinkWrench<true>(w.art, rhdr.z, rhdr.w, -forceSum, -torqueB, ry + w.dofOffsets[rhdr.z]);
-	}
-	else if (flags & kDynB)
-	{
-		add(y[b].linear, -forceSum);
-		add(y[b].angular, -torqueB);
+		const unsigned int e = w.robotAdj[k];
+		const int m = (int)(e >> 1);
+		if (!w.activeMask[m]) continue;
+		const int4 rhdr = w.robotHeader[m];
+		const F f = w.wForce[m];
+		if ((e & 1u) == 0u)
+			scatterLinkWrench(w.art, rhdr.x, rhdr.y, f, w.wTorqueA[m], ry);
+		else
+			scatterLinkWrench(w.art, rhdr.z, rhdr.w, -f, -w.wTorqueB[m], ry);
 	}
 }
 
@@ -760,8 +901,8 @@ __global__ void rowsLineKernel(Work w)
 	blockReduceSum2<kBlock>(gSum, hSum);
 	if (threadIdx.x == 0)
 	{
-		if (gSum != 0.f) atomicAdd(&w.state->deriv, gSum);
-		if (hSum != 0.f) atomicAdd(&w.state->hess, hSum);
+		w.partialsA[blockIdx.x] = gSum;
+		w.partialsB[blockIdx.x] = hSum;
 	}
 }
 
@@ -804,18 +945,17 @@ __global__ void lineSlopeKernel(Work w)
 }
 
 // ---------------------------------------------------------------------------
-// Rigid body CG / Newton kernels (CUDA)
+// Rigid body CG / Newton kernels (CUDA, deterministic zero-atomic)
 // ---------------------------------------------------------------------------
 
 __global__ void initGradient(Work w)
 {
 	int i = blockIdx.x*blockDim.x + threadIdx.x;
 	if (i >= w.nb || w.state->done) return;
-	if (isProxy(w, i)) { w.gradient[i] = {}; w.velocity[i] = {}; return; }
-	w.gradient[i] = w.x[i];
+	if (isProxy(w, i)) { w.velocity[i] = {}; return; }
 	w.velocity[i] = applyInverse(w,i,w.x[i]);
 }
-__global__ void initCG(Work w)
+__global__ void gatherGradientInitCG(Work w)
 {
 	if (w.state->done) return;
 	int i = blockIdx.x*kBlock + threadIdx.x;
@@ -824,53 +964,70 @@ __global__ void initCG(Work w)
 	{
 		if (isProxy(w, i))
 		{
-			w.step[i] = w.residual[i] = w.direction[i] = w.product[i] = w.velocity[i] = {};
+			w.gradient[i] = w.step[i] = w.residual[i] = w.direction[i] = w.product[i] = w.velocity[i] = {};
 		}
 		else
 		{
-			V g = w.gradient[i], r = {-g.linear,-g.angular};
+			V g = w.x[i];
+			accumulateBodyWrenchesGpu(w, i, g);
+			w.gradient[i] = g;
+			V r = {-g.linear, -g.angular};
 			w.step[i] = {};
-			w.residual[i] = w.direction[i] = w.product[i] = r;
-			V v = applyInverse(w,i,r);
+			w.residual[i] = w.direction[i] = r;
+			V v = applyInverse(w, i, r);
 			w.velocity[i] = v;
 			val = dot(r, v);
 		}
 	}
 	val = blockReduceSum<kBlock>(val);
-	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->norm[0], val);
+	if (threadIdx.x == 0) w.partialsA[blockIdx.x] = val;
 }
-__global__ void checkGradient(State* s, int iteration, float tolerance)
+__global__ void checkGradient(Work w, int iteration, float tolerance)
 {
+	auto* s = w.state;
 	if (s->done) return;
-	const float n0 = s->norm[0];
-	if (!iteration) s->initial = n0;
-	s->done = n0 <= fmaxf(1.e-25f, s->initial * tolerance * tolerance);
-	s->threshold = fmaxf(1.e-25f, n0 * 1.e-10f);
-	s->solved[0] = s->solved[1] = false;
-	s->accepted = false;
-	s->norm[1] = 0.f;
-	s->curvature[0] = s->curvature[1] = 0.f;
-	s->linear = s->quadratic = s->deriv = s->hess = s->lo = 0.f;
-	s->alpha = s->hi = 1.f;
+	float v = 0.f;
+	for (int i = threadIdx.x; i < w.nbBlk; i += kBlock) v += w.partialsA[i];
+	if (w.nr > 0)
+		for (int i = threadIdx.x; i < w.nrBlk; i += kBlock) v += w.robotPartialsA[i];
+	const float n0 = blockReduceSum<kBlock>(v);
+	if (threadIdx.x == 0)
+	{
+		s->norm[0] = n0;
+		if (!iteration) s->initial = n0;
+		s->done = n0 <= fmaxf(1.e-25f, s->initial * tolerance * tolerance);
+		s->threshold = fmaxf(1.e-25f, n0 * 1.e-10f);
+		s->solved[0] = s->solved[1] = false;
+		s->accepted = false;
+		s->norm[1] = 0.f;
+		s->curvature[0] = s->curvature[1] = 0.f;
+		s->linear = s->quadratic = s->deriv = s->hess = s->lo = 0.f;
+		s->alpha = s->hi = 1.f;
+	}
 }
-__global__ void curvature(Work w, int cur)
+__global__ void gatherHessianCurvature(Work w, int cur)
 {
 	if (w.state->done || w.state->solved[cur]) return;
-	if (blockIdx.x == 0 && threadIdx.x == 0) w.state->norm[cur ^ 1] = 0.f;
 	int i = blockIdx.x*kBlock + threadIdx.x;
 	float val = 0.f;
 	if (i < w.nb && !isProxy(w, i))
-		val = dot(w.velocity[i], w.product[i]);
+	{
+		V prod = w.direction[i];
+		accumulateBodyWrenchesGpu(w, i, prod);
+		w.product[i] = prod;
+		val = dot(w.velocity[i], prod);
+	}
 	val = blockReduceSum<kBlock>(val);
-	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->curvature[cur], val);
+	if (threadIdx.x == 0) w.partialsA[blockIdx.x] = val;
 }
 __global__ void updateCG(Work w, int cur)
 {
 	auto& s = *w.state;
-	const float curv = s.curvature[cur];
-	if (s.done || s.solved[cur] || !(curv > 0.f)) return;
-	const int nxt = cur ^ 1;
-	if (blockIdx.x == 0 && threadIdx.x == 0) s.curvature[nxt] = 0.f;
+	if (s.done || s.solved[cur]) return;
+	const float curv = reducePartialsBroadcast<kBlock>(
+		w.partialsA, w.nbBlk, w.nr > 0 ? w.robotPartialsA : nullptr, w.nr > 0 ? w.nrBlk : 0);
+	if (blockIdx.x == 0 && threadIdx.x == 0) s.curvature[cur] = curv;
+	if (!(curv > 0.f)) return;
 	int i = blockIdx.x*kBlock + threadIdx.x;
 	float val = 0.f;
 	if (i < w.nb && !isProxy(w, i))
@@ -882,7 +1039,7 @@ __global__ void updateCG(Work w, int cur)
 		val = dot(r, applyInverse(w,i,r));
 	}
 	val = blockReduceSum<kBlock>(val);
-	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&s.norm[nxt], val);
+	if (threadIdx.x == 0) w.partialsB[blockIdx.x] = val;
 }
 __global__ void nextCG(Work w, int cur)
 {
@@ -890,14 +1047,24 @@ __global__ void nextCG(Work w, int cur)
 	if (s.done) return;
 	const int nxt = cur ^ 1;
 	const float curv = s.curvature[cur];
-	const float newNorm = s.norm[nxt];
-	const bool nowSolved = s.solved[cur] || !(curv > 0.f) || newNorm <= s.threshold;
-	if (blockIdx.x == 0 && threadIdx.x == 0) s.solved[nxt] = nowSolved;
+	if (s.solved[cur] || !(curv > 0.f))
+	{
+		if (blockIdx.x == 0 && threadIdx.x == 0) s.solved[nxt] = true;
+		return;
+	}
+	const float newNorm = reducePartialsBroadcast<kBlock>(
+		w.partialsB, w.nbBlk, w.nr > 0 ? w.robotPartialsB : nullptr, w.nr > 0 ? w.nrBlk : 0);
+	const bool nowSolved = newNorm <= s.threshold;
+	if (blockIdx.x == 0 && threadIdx.x == 0)
+	{
+		s.norm[nxt] = newNorm;
+		s.solved[nxt] = nowSolved;
+	}
 	if (nowSolved) return;
-	int i = blockIdx.x*blockDim.x + threadIdx.x;
+	int i = blockIdx.x*kBlock + threadIdx.x;
 	if (i >= w.nb || isProxy(w, i)) return;
 	V d = plus(w.residual[i], w.direction[i], newNorm / s.norm[cur]);
-	w.direction[i] = w.product[i] = d;
+	w.direction[i] = d;
 	w.velocity[i] = applyInverse(w,i,d);
 }
 __global__ void lineMass(Work w)
@@ -915,26 +1082,53 @@ __global__ void lineMass(Work w)
 	blockReduceSum2<kBlock>(lin, quad);
 	if (threadIdx.x == 0)
 	{
-		if (lin != 0.f) atomicAdd(&w.state->linear, lin);
-		if (quad != 0.f) atomicAdd(&w.state->quadratic, quad);
+		w.partialsA[blockIdx.x] = lin;
+		w.partialsB[blockIdx.x] = quad;
+	}
+}
+__global__ void sumLineMass(Work w)
+{
+	auto* s = w.state;
+	if (s->done) return;
+	float lin = 0.f, quad = 0.f;
+	for (int i = threadIdx.x; i < w.nbBlk; i += kBlock) { lin += w.partialsA[i]; quad += w.partialsB[i]; }
+	if (w.nr > 0)
+		for (int i = threadIdx.x; i < w.nrBlk; i += kBlock) { lin += w.robotPartialsA[i]; quad += w.robotPartialsB[i]; }
+	blockReduceSum2<kBlock>(lin, quad);
+	if (threadIdx.x == 0)
+	{
+		s->linear = lin;
+		s->quadratic = quad;
 	}
 }
 // Safeguarded Newton search on the piecewise quadratic restricted to [0,1].
 // A negative derivative is always safe by convexity, even at the iteration cap.
-__global__ void lineStep(State* s, bool last)
+__global__ void lineStep(Work w, bool last)
 {
+	auto* s = w.state;
 	if (s->done || s->accepted) return;
-	float g = s->linear + s->alpha*s->quadratic + s->deriv;
-	if ((s->alpha == 1.f && g <= 0.f) || fabsf(g) <= 1.e-6f*s->quadratic)
+	const int limit = activeManifolds(w);
+	const int activeBlocks = (limit + kBlock - 1) / kBlock;
+	float deriv = 0.f, hess = 0.f;
+	for (int i = threadIdx.x; i < activeBlocks; i += kBlock)
 	{
-		s->accepted = true;
-		return;
+		deriv += w.partialsA[i];
+		hess += w.partialsB[i];
 	}
-	if (g > 0.f) s->hi = s->alpha; else s->lo = s->alpha;
-	float a = s->alpha - g/fmaxf(1.e-30f,s->quadratic + s->hess);
-	if (!(a > s->lo && a < s->hi)) a = .5f*(s->lo+s->hi);
-	s->alpha = last ? s->lo : a;
-	s->deriv = s->hess = 0.f;
+	blockReduceSum2<kBlock>(deriv, hess);
+	if (threadIdx.x == 0)
+	{
+		const float g = s->linear + s->alpha * s->quadratic + deriv;
+		if ((s->alpha == 1.f && g <= 0.f) || fabsf(g) <= 1.e-6f * s->quadratic)
+		{
+			s->accepted = true;
+			return;
+		}
+		if (g > 0.f) s->hi = s->alpha; else s->lo = s->alpha;
+		float a = s->alpha - g / fmaxf(1.e-30f, s->quadratic + hess);
+		if (!(a > s->lo && a < s->hi)) a = .5f * (s->lo + s->hi);
+		s->alpha = last ? s->lo : a;
+	}
 }
 __global__ void takeStep(Work w)
 {
@@ -952,7 +1146,7 @@ __global__ void apply(Work w)
 }
 
 // ---------------------------------------------------------------------------
-// Articulated robot CG / Newton kernels (CUDA)
+// Articulated robot CG / Newton kernels (CUDA, deterministic zero-atomic)
 // ---------------------------------------------------------------------------
 
 __global__ void initRobotGradient(Work w)
@@ -960,13 +1154,10 @@ __global__ void initRobotGradient(Work w)
 	int inst = blockIdx.x * blockDim.x + threadIdx.x;
 	if (inst >= w.nr || w.state->done) return;
 	const int off = w.dofOffsets[inst];
-	const int n = w.dofOffsets[inst + 1] - off;
-	for (int d = 0; d < n; ++d)
-		w.rgrad[off + d] = w.rx[off + d];
 	solveRobotInverseMass(w.art, inst, w.rx + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
 }
 
-__global__ void initRobotCG(Work w)
+__global__ void gatherRobotGradientInitCG(Work w)
 {
 	if (w.state->done) return;
 	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
@@ -975,27 +1166,40 @@ __global__ void initRobotCG(Work w)
 	{
 		const int off = w.dofOffsets[inst];
 		const int n = w.dofOffsets[inst + 1] - off;
+		float* rg = w.rgrad + off;
+		for (int d = 0; d < n; ++d) rg[d] = w.rx[off + d];
+		accumulateRobotWrenchesGpu(w, inst, rg);
 		for (int d = 0; d < n; ++d)
 		{
-			float r = -w.rgrad[off + d];
+			float r = -rg[d];
 			w.rstep[off + d] = 0.f;
-			w.rres[off + d] = w.rdir[off + d] = w.rprod[off + d] = r;
+			w.rres[off + d] = w.rdir[off + d] = r;
 		}
 		solveRobotInverseMass(w.art, inst, w.rres + off, w.rvel + off, w.rz + (size_t)inst * w.maxBodies, w.maxBodies);
 		for (int d = 0; d < n; ++d)
 			localNorm += w.rres[off + d] * w.rvel[off + d];
 	}
 	localNorm = blockReduceSum<kRobotBlock>(localNorm);
-	if (threadIdx.x == 0 && localNorm != 0.f) atomicAdd(&w.state->norm[0], localNorm);
+	if (threadIdx.x == 0) w.robotPartialsA[blockIdx.x] = localNorm;
 }
 
-__global__ void robotCurvature(Work w, int cur)
+__global__ void gatherRobotHessianCurvature(Work w, int cur)
 {
 	if (w.state->done || w.state->solved[cur]) return;
-	int d = blockIdx.x * kBlock + threadIdx.x;
-	float val = (d < w.nd) ? (w.rvel[d] * w.rprod[d]) : 0.f;
-	val = blockReduceSum<kBlock>(val);
-	if (threadIdx.x == 0 && val != 0.f) atomicAdd(&w.state->curvature[cur], val);
+	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
+	float localCurv = 0.f;
+	if (inst < w.nr)
+	{
+		const int off = w.dofOffsets[inst];
+		const int n = w.dofOffsets[inst + 1] - off;
+		float* rp = w.rprod + off;
+		for (int d = 0; d < n; ++d) rp[d] = w.rdir[off + d];
+		accumulateRobotWrenchesGpu(w, inst, rp);
+		for (int d = 0; d < n; ++d)
+			localCurv += w.rvel[off + d] * rp[d];
+	}
+	localCurv = blockReduceSum<kRobotBlock>(localCurv);
+	if (threadIdx.x == 0) w.robotPartialsA[blockIdx.x] = localCurv;
 }
 
 __global__ void updateRobotCG(Work w, int cur)
@@ -1003,7 +1207,6 @@ __global__ void updateRobotCG(Work w, int cur)
 	auto& s = *w.state;
 	const float curv = s.curvature[cur];
 	if (s.done || s.solved[cur] || !(curv > 0.f)) return;
-	const int nxt = cur ^ 1;
 	int inst = blockIdx.x * kRobotBlock + threadIdx.x;
 	float localNorm = 0.f;
 	if (inst < w.nr)
@@ -1023,7 +1226,7 @@ __global__ void updateRobotCG(Work w, int cur)
 			localNorm += w.rres[off + d] * w.rminvr[off + d];
 	}
 	localNorm = blockReduceSum<kRobotBlock>(localNorm);
-	if (threadIdx.x == 0 && localNorm != 0.f) atomicAdd(&s.norm[nxt], localNorm);
+	if (threadIdx.x == 0) w.robotPartialsB[blockIdx.x] = localNorm;
 }
 
 __global__ void nextRobotCG(Work w, int cur)
@@ -1034,7 +1237,7 @@ __global__ void nextRobotCG(Work w, int cur)
 	if (d >= w.nd || s.done || s.solved[nxt]) return;
 	const float beta = s.norm[nxt] / s.norm[cur];
 	const float dir = w.rres[d] + beta * w.rdir[d];
-	w.rdir[d] = w.rprod[d] = dir;
+	w.rdir[d] = dir;
 	w.rvel[d] = w.rminvr[d] + beta * w.rvel[d];
 }
 
@@ -1058,8 +1261,8 @@ __global__ void robotLineMass(Work w)
 	blockReduceSum2<kRobotBlock>(lin, quad);
 	if (threadIdx.x == 0)
 	{
-		if (lin != 0.f) atomicAdd(&w.state->linear, lin);
-		if (quad != 0.f) atomicAdd(&w.state->quadratic, quad);
+		w.robotPartialsA[blockIdx.x] = lin;
+		w.robotPartialsB[blockIdx.x] = quad;
 	}
 }
 
@@ -1084,25 +1287,24 @@ __global__ void applyRobot(Work w)
 
 void iterateCuda(Work w, Settings opt, cudaStream_t st)
 {
-	const int nb = 1 + (w.nb - 1) / kBlock;
+	const int nb = w.nbBlk;
 	const int nm = 1 + (w.nm - 1) / kBlock;
 	const bool hasRobots = w.nr > 0 && w.nd > 0;
-	const int nrBlk = hasRobots ? 1 + (w.nr - 1) / kRobotBlock : 0;
-	const int ndBlk = hasRobots ? 1 + (w.nd - 1) / kBlock : 0;
+	const int nrBlk = w.nrBlk;
+	const int ndBlk = w.ndBlk;
 	for (int j = 0; j < opt.iterations; ++j)
 	{
 		{
 			B4_PROFILE("primal_newton::gradient");
-			B4_CUDA_CHECK(cudaMemsetAsync(&w.state->norm[0], 0, sizeof(float), st));
 			B4_LAUNCH(initGradient, nb, kBlock, 0, st)(w);
 			if (hasRobots) B4_LAUNCH(initRobotGradient, nrBlk, kRobotBlock, 0, st)(w);
 			if (hasRobots)
-				B4_LAUNCH((rowsKernel<Gradient, true>), nm, kBlock, 0, st)(w, 0);
+				B4_LAUNCH((rowsWrenchKernel<Gradient, true>), nm, kBlock, 0, st)(w, 0);
 			else
-				B4_LAUNCH((rowsKernel<Gradient, false>), nm, kBlock, 0, st)(w, 0);
-			B4_LAUNCH_COOP(initCG, nb, kBlock, 0, st)(w);
-			if (hasRobots) B4_LAUNCH_COOP(initRobotCG, nrBlk, kRobotBlock, 0, st)(w);
-			B4_LAUNCH(checkGradient, 1, 1, 0, st)(w.state, j, opt.tolerance);
+				B4_LAUNCH((rowsWrenchKernel<Gradient, false>), nm, kBlock, 0, st)(w, 0);
+			B4_LAUNCH_COOP(gatherGradientInitCG, nb, kBlock, 0, st)(w);
+			if (hasRobots) B4_LAUNCH_COOP(gatherRobotGradientInitCG, nrBlk, kRobotBlock, 0, st)(w);
+			B4_LAUNCH_COOP(checkGradient, 1, kBlock, 0, st)(w, j, opt.tolerance);
 		}
 		{
 			B4_PROFILE("primal_newton::cg");
@@ -1110,16 +1312,16 @@ void iterateCuda(Work w, Settings opt, cudaStream_t st)
 			{
 				const int cur = k & 1;
 				if (hasRobots)
-					B4_LAUNCH((rowsKernel<Hessian, true>), nm, kBlock, 0, st)(w, cur);
+					B4_LAUNCH((rowsWrenchKernel<Hessian, true>), nm, kBlock, 0, st)(w, cur);
 				else
-					B4_LAUNCH((rowsKernel<Hessian, false>), nm, kBlock, 0, st)(w, cur);
-				B4_LAUNCH_COOP(curvature, nb, kBlock, 0, st)(w, cur);
-				if (hasRobots) B4_LAUNCH_COOP(robotCurvature, ndBlk, kBlock, 0, st)(w, cur);
+					B4_LAUNCH((rowsWrenchKernel<Hessian, false>), nm, kBlock, 0, st)(w, cur);
+				B4_LAUNCH_COOP(gatherHessianCurvature, nb, kBlock, 0, st)(w, cur);
+				if (hasRobots) B4_LAUNCH_COOP(gatherRobotHessianCurvature, nrBlk, kRobotBlock, 0, st)(w, cur);
 				B4_LAUNCH_COOP(updateCG, nb, kBlock, 0, st)(w, cur);
 				if (hasRobots) B4_LAUNCH_COOP(updateRobotCG, nrBlk, kRobotBlock, 0, st)(w, cur);
 				if (k + 1 < opt.cgIterations)
 				{
-					B4_LAUNCH(nextCG, nb, kBlock, 0, st)(w, cur);
+					B4_LAUNCH_COOP(nextCG, nb, kBlock, 0, st)(w, cur);
 					if (hasRobots) B4_LAUNCH(nextRobotCG, ndBlk, kBlock, 0, st)(w, cur);
 				}
 			}
@@ -1128,6 +1330,7 @@ void iterateCuda(Work w, Settings opt, cudaStream_t st)
 			B4_PROFILE("primal_newton::lineSearch");
 			B4_LAUNCH_COOP(lineMass, nb, kBlock, 0, st)(w);
 			if (hasRobots) B4_LAUNCH_COOP(robotLineMass, nrBlk, kRobotBlock, 0, st)(w);
+			B4_LAUNCH_COOP(sumLineMass, 1, kBlock, 0, st)(w);
 			if (hasRobots)
 				B4_LAUNCH((lineSlopeKernel<true>), nm, kBlock, 0, st)(w);
 			else
@@ -1135,7 +1338,7 @@ void iterateCuda(Work w, Settings opt, cudaStream_t st)
 			for (int k = 0; k < 12; ++k)
 			{
 				B4_LAUNCH_COOP(rowsLineKernel, nm, kBlock, 0, st)(w);
-				B4_LAUNCH(lineStep, 1, 1, 0, st)(w.state, k == 11);
+				B4_LAUNCH_COOP(lineStep, 1, kBlock, 0, st)(w, k == 11);
 			}
 			B4_LAUNCH(takeStep, nb, kBlock, 0, st)(w);
 			if (hasRobots) B4_LAUNCH(robotTakeStep, ndBlk, kBlock, 0, st)(w);
@@ -1443,15 +1646,15 @@ inline void accumulateRobotWrenches(const Work& w, int inst, const int* rOff, co
 		const int4 rhdr = w.robotHeader[m];
 		if ((e & 1u) == 0u)
 		{
-			scatterLinkWrench<false>(w.art, rhdr.x, rhdr.y,
-									 b4_cuMakeFloat4(mw.fx, mw.fy, mw.fz, 0.f),
-									 b4_cuMakeFloat4(mw.tax, mw.tay, mw.taz, 0.f), ry);
+			scatterLinkWrench(w.art, rhdr.x, rhdr.y,
+							  b4_cuMakeFloat4(mw.fx, mw.fy, mw.fz, 0.f),
+							  b4_cuMakeFloat4(mw.tax, mw.tay, mw.taz, 0.f), ry);
 		}
 		else
 		{
-			scatterLinkWrench<false>(w.art, rhdr.z, rhdr.w,
-									 b4_cuMakeFloat4(-mw.fx, -mw.fy, -mw.fz, 0.f),
-									 b4_cuMakeFloat4(-mw.tbx, -mw.tby, -mw.tbz, 0.f), ry);
+			scatterLinkWrench(w.art, rhdr.z, rhdr.w,
+							  b4_cuMakeFloat4(-mw.fx, -mw.fy, -mw.fz, 0.f),
+							  b4_cuMakeFloat4(-mw.tbx, -mw.tby, -mw.tbz, 0.f), ry);
 		}
 	}
 }
@@ -1988,6 +2191,13 @@ struct b4_GpuPrimalNewtonSolverCUDA::Data
 	b4_CudaGraphRegionCUDA graph;
 #ifdef B4_CPU
 	CpuScratch cpu;
+#else
+	b4_CudaArray<int> bodyCounts, bodyOffsets, bodyCursor;
+	b4_CudaArray<unsigned int> bodyAdj;
+	b4_CudaArray<int> robotCounts, robotOffsets, robotCursor;
+	b4_CudaArray<unsigned int> robotAdj;
+	b4_CudaArray<float> partialsA, partialsB, robotPartialsA, robotPartialsB;
+	b4_CudaArray<unsigned char> scanTemp;
 #endif
 	explicit Data(cudaStream_t st)
 		: stream(st),
@@ -2001,6 +2211,22 @@ struct b4_GpuPrimalNewtonSolverCUDA::Data
 		  activeMask(st),
 		  manifoldFloats(st),
 		  state(st)
+#ifndef B4_CPU
+		  ,
+		  bodyCounts(st),
+		  bodyOffsets(st),
+		  bodyCursor(st),
+		  bodyAdj(st),
+		  robotCounts(st),
+		  robotOffsets(st),
+		  robotCursor(st),
+		  robotAdj(st),
+		  partialsA(st),
+		  partialsB(st),
+		  robotPartialsA(st),
+		  robotPartialsB(st),
+		  scanTemp(st)
+#endif
 	{
 	}
 };
@@ -2197,24 +2423,103 @@ void b4_GpuPrimalNewtonSolverCUDA::solveVelocities(const b4_GpuStepSolverArgsCUD
 		iterateCpu(w, nm, m_settings, d.cpu);
 	}
 #else
+	const bool hasRobots = w.nr > 0 && w.nd > 0;
+	const int nbBlk = 1 + (a.numBodies - 1) / kBlock;
+	const int nmBlk = 1 + (nm - 1) / kBlock;
+	const int maxPartials = nbBlk > nmBlk ? nbBlk : nmBlk;
+	const int nrBlk = hasRobots ? 1 + (w.nr - 1) / kRobotBlock : 0;
+	const int ndBlk = hasRobots ? 1 + (w.nd - 1) / kBlock : 0;
+
+	w.wForce = mf + 23 * st;
+	w.wTorqueA = mf + 24 * st;
+	w.wTorqueB = mf + 25 * st;
+	w.nbBlk = nbBlk;
+	w.nrBlk = nrBlk;
+	w.ndBlk = ndBlk;
+
+	d.bodyCounts.resize(n + 1, false);
+	d.bodyOffsets.resize(n + 1, false);
+	d.bodyCursor.resize(n + 1, false);
+	d.bodyAdj.resize(2 * (size_t)nm, false);
+	d.partialsA.resize((size_t)maxPartials, false);
+	d.partialsB.resize((size_t)maxPartials, false);
+	w.bodyCounts = d.bodyCounts.getDeviceBuffer();
+	w.bodyOffsets = d.bodyOffsets.getDeviceBuffer();
+	w.bodyCursor = d.bodyCursor.getDeviceBuffer();
+	w.bodyAdj = d.bodyAdj.getDeviceBuffer();
+	w.partialsA = d.partialsA.getDeviceBuffer();
+	w.partialsB = d.partialsB.getDeviceBuffer();
+
+	size_t scanBytes = 0;
+	B4_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, scanBytes, w.bodyCounts, w.bodyOffsets, a.numBodies + 1, a.stream));
+	if (hasRobots)
+	{
+		d.robotCounts.resize((size_t)w.nr + 1, false);
+		d.robotOffsets.resize((size_t)w.nr + 1, false);
+		d.robotCursor.resize((size_t)w.nr + 1, false);
+		d.robotAdj.resize(2 * (size_t)nm, false);
+		const int maxRPartials = nrBlk > ndBlk ? nrBlk : ndBlk;
+		d.robotPartialsA.resize((size_t)maxRPartials, false);
+		d.robotPartialsB.resize((size_t)maxRPartials, false);
+		w.robotCounts = d.robotCounts.getDeviceBuffer();
+		w.robotOffsets = d.robotOffsets.getDeviceBuffer();
+		w.robotCursor = d.robotCursor.getDeviceBuffer();
+		w.robotAdj = d.robotAdj.getDeviceBuffer();
+		w.robotPartialsA = d.robotPartialsA.getDeviceBuffer();
+		w.robotPartialsB = d.robotPartialsB.getDeviceBuffer();
+		size_t rScanBytes = 0;
+		B4_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, rScanBytes, w.robotCounts, w.robotOffsets, w.nr + 1, a.stream));
+		if (rScanBytes > scanBytes) scanBytes = rScanBytes;
+	}
+	if (scanBytes < 1) scanBytes = 1;
+	d.scanTemp.resize(scanBytes, false);
+
 	{
 		B4_PROFILE("primal_newton::prepare");
-		if (w.nr > 0 && w.nd > 0)
-			B4_LAUNCH((prepareKernel<true>), 1 + (nm - 1) / kBlock, kBlock, 0, a.stream)(
+		d.bodyCounts.fillZeroAsync(n + 1);
+		if (hasRobots) d.robotCounts.fillZeroAsync((size_t)w.nr + 1);
+		if (hasRobots)
+			B4_LAUNCH((prepareKernel<true>), nmBlk, kBlock, 0, a.stream)(
 				w, contacts, a.timeStep, d.before.getDeviceBuffer(), d.qdBefore.getDeviceBuffer(), m_settings);
 		else
-			B4_LAUNCH((prepareKernel<false>), 1 + (nm - 1) / kBlock, kBlock, 0, a.stream)(
+			B4_LAUNCH((prepareKernel<false>), nmBlk, kBlock, 0, a.stream)(
 				w, contacts, a.timeStep, d.before.getDeviceBuffer(), nullptr, m_settings);
+
+		size_t tmpSize = d.scanTemp.size();
+		B4_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d.scanTemp.getDeviceBuffer(), tmpSize, w.bodyCounts, w.bodyOffsets,
+													a.numBodies + 1, a.stream));
+		B4_CUDA_CHECK(cudaMemcpyAsync(w.bodyCursor, w.bodyOffsets, (n + 1) * sizeof(int), cudaMemcpyDeviceToDevice, a.stream));
+		if (hasRobots)
+		{
+			tmpSize = d.scanTemp.size();
+			B4_CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d.scanTemp.getDeviceBuffer(), tmpSize, w.robotCounts, w.robotOffsets,
+														w.nr + 1, a.stream));
+			B4_CUDA_CHECK(cudaMemcpyAsync(w.robotCursor, w.robotOffsets, ((size_t)w.nr + 1) * sizeof(int),
+										  cudaMemcpyDeviceToDevice, a.stream));
+		}
+
+		if (hasRobots)
+			B4_LAUNCH((fillAdjKernel<true>), nmBlk, kBlock, 0, a.stream)(w);
+		else
+			B4_LAUNCH((fillAdjKernel<false>), nmBlk, kBlock, 0, a.stream)(w);
+
+		B4_LAUNCH(sortAdjKernel, nbBlk, kBlock, 0, a.stream)(a.numBodies, w.bodyOffsets, w.bodyAdj);
+		if (hasRobots)
+			B4_LAUNCH(sortAdjKernel, nrBlk, kRobotBlock, 0, a.stream)(w.nr, w.robotOffsets, w.robotAdj);
 	}
-	// Cache only the iterative part. Geometry, dt, gravity, material and
-	// contact-buffer changes are consumed by prepare outside the graph.
+	// Cache only the iterative part. Geometry, dt, gravity, material, CSR
+	// adjacency, and contact-buffer changes are built outside the graph.
 	unsigned long long key = 1469598103934665603ULL;
 	auto mix = [&](size_t x) { key = (key ^ x)*1099511628211ULL; };
 	mix(n); mix((size_t)nm); mix((size_t)stride); mix(size_t(w.numContacts));
 	mix(size_t(v)); mix(size_t(w.state)); mix(size_t(w.header)); mix(size_t(w.activeMask));
 	mix(size_t(mf)); mix(size_t(w.bodies)); mix(size_t(w.inertia));
+	mix(size_t(w.bodyOffsets)); mix(size_t(w.bodyAdj));
+	mix(size_t(w.partialsA)); mix(size_t(w.partialsB));
 	mix(size_t(w.nr)); mix(size_t(w.nd)); mix(size_t(w.maxBodies));
-	mix(size_t(w.robotHeader)); mix(size_t(w.rx)); mix(size_t(w.rz)); mix(size_t(w.dofOffsets));
+	mix(size_t(w.robotHeader)); mix(size_t(w.robotOffsets)); mix(size_t(w.robotAdj));
+	mix(size_t(w.robotPartialsA)); mix(size_t(w.robotPartialsB));
+	mix(size_t(w.rx)); mix(size_t(w.rz)); mix(size_t(w.dofOffsets));
 	mix(size_t(w.art.instances)); mix(size_t(w.art.bodyLinks));
 	cudaStreamCaptureStatus capture;
 	B4_CUDA_CHECK(cudaStreamIsCapturing(a.stream,&capture));
