@@ -1745,6 +1745,7 @@ void b4_GpuRigidBodyPipelineCUDA::solveMixedJointsAndIntegrate(int numContacts, 
 		prepareArticulations();
 		d.m_newton->setArticulations(
 			d.m_articulations && !d.m_articulations->empty() ? d.m_articulations : nullptr);
+		d.m_newton->setPoint2PointJoints(nullptr, 0);
 	}
 	if (!dviContacts && !primalContacts) d.m_solver2->reserveForContacts(numContacts, d.m_narrowphase->getNumRigidBodies());
 	sortContactsForDeterminism(numContacts, contacts);
@@ -1946,6 +1947,8 @@ void b4_GpuRigidBodyPipelineCUDA::solveMixedJointsAndIntegrate(int numContacts, 
 		for (int sweep = 0; sweep < d.m_jointCouplingIterations; ++sweep)
 			solveSweep(args, sweep == 0);
 		advancePoses(nb, bodies, dt, d.m_angularDamping, d.m_stream);
+		if (primalContacts && d.m_articulations && !d.m_articulations->empty())
+			d.m_articulations->finishPrimalStep(dt, args.gravity, args.bodies, d.m_stream);
 	}
 	for (auto& entry : d.m_jointBatches)
 	{
@@ -1974,9 +1977,32 @@ void b4_GpuRigidBodyPipelineCUDA::solveAndIntegrate(int numContacts, b4_Contact4
 	} restoreCount{m_data,contactCountGpu != nullptr};
 	m_data->m_externalContactCountGpu = contactCountGpu;
 	if (contactCountGpu) m_data->m_solver2->setContactsAreCapacity(true);
-	if (!m_data->m_jointAssignments.empty() ||
-		((manifoldModelActive() || m_data->m_stepSolver == m_data->m_newton) && !m_data->m_joints.size() &&
-		 m_data->m_cpuConstraints.size()))
+	// Plain unbreakable point-to-point joints (such as interactive mouse-pick anchors)
+	// can be solved simultaneously inside primal_newton's single Newton+PCG solve,
+	// avoiding m_jointCouplingIterations full contact solves and PGS joint batching.
+	bool primalCoupledP2P = false;
+	if (m_data->m_stepSolver == m_data->m_newton && m_data->m_jointAssignments.empty() &&
+		!m_data->m_joints.size() && m_data->m_cpuConstraints.size())
+	{
+		primalCoupledP2P = true;
+		for (int i = 0; i < m_data->m_cpuConstraints.size(); ++i)
+		{
+			const auto& c = m_data->m_cpuConstraints[i];
+			if (c.m_constraintType != B4_GPU_POINT2POINT_CONSTRAINT_TYPE ||
+				(c.m_flags & B4_CONSTRAINT_FLAG_POINT_SPRING) ||
+				c.m_motor[0] != 0.f || c.m_motor[1] != 0.f ||
+				c.m_springStiffness != 0.f || c.m_springDamping != 0.f ||
+				c.m_breakingImpulseThreshold < 1.e20f)
+			{
+				primalCoupledP2P = false;
+				break;
+			}
+		}
+	}
+	if (!primalCoupledP2P &&
+		(!m_data->m_jointAssignments.empty() ||
+		 ((manifoldModelActive() || m_data->m_stepSolver == m_data->m_newton) && !m_data->m_joints.size() &&
+		  m_data->m_cpuConstraints.size())))
 	{
 		solveMixedJointsAndIntegrate(numContacts, contacts, timeStep);
 		return;
@@ -2022,6 +2048,20 @@ void b4_GpuRigidBodyPipelineCUDA::solveAndIntegrate(int numContacts, b4_Contact4
 		prepareArticulations();
 		m_data->m_newton->setArticulations(
 			m_data->m_articulations && !m_data->m_articulations->empty() ? m_data->m_articulations : nullptr);
+		if (primalCoupledP2P)
+		{
+			if (m_data->m_constraintsDirty)
+			{
+				m_data->m_gpuConstraints->copyFromHost(m_data->m_cpuConstraints);
+				m_data->m_constraintsDirty = false;
+			}
+			m_data->m_newton->setPoint2PointJoints(
+				m_data->m_gpuConstraints->getDeviceBuffer(), m_data->m_cpuConstraints.size());
+		}
+		else
+		{
+			m_data->m_newton->setPoint2PointJoints(nullptr, 0);
+		}
 	}
 	sortContactsForDeterminism(numContacts, contacts);
 	b4_GpuStepSolverArgsCUDA args;

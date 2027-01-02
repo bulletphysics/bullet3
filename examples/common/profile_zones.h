@@ -123,10 +123,8 @@ public:
 	{
 		if (!m_installed)
 			return;
-		//	b4_SetCustom*ProfileZoneFunc assigns the pointer unconditionally, so
-		//	restore no-ops rather than passing null.
-		b4_SetCustomEnterProfileZoneFunc(&ProfileCollector::onEnterNoop);
-		b4_SetCustomLeaveProfileZoneFunc(&ProfileCollector::onLeaveNoop);
+		b4_SetCustomEnterProfileZoneFunc(nullptr);
+		b4_SetCustomLeaveProfileZoneFunc(nullptr);
 		m_installed = false;
 	}
 
